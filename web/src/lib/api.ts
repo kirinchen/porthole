@@ -20,6 +20,8 @@ export interface SearchMatch {
 export interface SearchFile {
   path: string;
   matches: SearchMatch[];
+  /** 路徑(含檔名)符合查詢。 */
+  name?: boolean;
 }
 
 export interface ThreadMeta {

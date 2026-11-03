@@ -100,9 +100,25 @@ interface SearchMatch {
 interface SearchFile {
   path: string; // 相對 repo root
   matches: SearchMatch[];
+  /** 路徑(含檔名)本身符合查詢 —— 二進位 / 太大的檔也照樣列(只是沒有內容命中)。 */
+  name?: boolean;
 }
 
-// 遞迴掃某目錄下所有檔,對每檔逐行比對 re;命中收進 out。達 SEARCH_MAX_MATCHES 即停(truncated)。
+// 遞迴掃某目錄下所有檔:相對路徑符合 re → 標 name;再逐行比對內容。有任一命中收進 out。
+// 達 SEARCH_MAX_MATCHES 即停(truncated;路徑命中也算一筆)。
+/** 讀成行陣列以比對內容;太大 / 二進位 / 讀不到 → 空(這種檔只比路徑)。 */
+async function readSearchable(full: string): Promise<string[]> {
+  try {
+    const st = await fs.stat(full);
+    if (st.size > SEARCH_MAX_FILE) return [];
+    const buf = await fs.readFile(full);
+    if (buf.subarray(0, BINARY_SNIFF).includes(0)) return []; // binary
+    return buf.toString('utf8').split(/\r?\n/);
+  } catch {
+    return []; // broken symlink / 讀取失敗
+  }
+}
+
 async function searchDir(
   dir: string,
   repoRoot: string,
@@ -121,18 +137,13 @@ async function searchDir(
       continue;
     }
     if (!d.isFile()) continue;
-    let buf: Buffer;
-    try {
-      const st = await fs.stat(full);
-      if (st.size > SEARCH_MAX_FILE) continue;
-      buf = await fs.readFile(full);
-    } catch {
-      continue; // broken symlink / 讀取失敗 → 跳過
-    }
-    if (buf.subarray(0, BINARY_SNIFF).includes(0)) continue; // binary
-    const lines = buf.toString('utf8').split(/\r?\n/);
+    const rel = path.relative(repoRoot, full);
+    re.lastIndex = 0;
+    const name = re.test(rel);
+    if (name) state.count++;
     const fileMatches: SearchMatch[] = [];
-    for (let i = 0; i < lines.length; i++) {
+    const lines = await readSearchable(full);
+    for (let i = 0; i < lines.length && !state.truncated; i++) {
       re.lastIndex = 0;
       const m = re.exec(lines[i]);
       if (!m) continue;
@@ -150,9 +161,10 @@ async function searchDir(
         break;
       }
     }
-    if (fileMatches.length) {
-      out.push({ path: path.relative(repoRoot, full), matches: fileMatches });
+    if (name || fileMatches.length) {
+      out.push({ path: rel, matches: fileMatches, ...(name ? { name: true } : {}) });
     }
+    if (state.count >= SEARCH_MAX_MATCHES) state.truncated = true;
   }
 }
 
@@ -222,6 +234,8 @@ export default async function fsRoutes(app: FastifyInstance) {
     const out: SearchFile[] = [];
     const state = { count: 0, truncated: false };
     await searchDir(repoRoot, repoRoot, re, out, state);
+    // 路徑相符的排前面(找檔名通常就是要開那個檔);其餘維持走訪順序。
+    out.sort((a, b) => Number(!!b.name) - Number(!!a.name));
     return { results: out, truncated: state.truncated };
   });
 

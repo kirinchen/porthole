@@ -37,6 +37,7 @@ import {
   AutoComplete,
   Table,
   Segmented,
+  Tag,
   message,
 } from 'antd';
 import type { TreeDataNode } from 'antd';
@@ -1619,10 +1620,14 @@ function HitLine({ text, col, len }: { text: string; col: number; len: number })
   );
 }
 
-/** 內容搜尋面板(Eclipse Ctrl+H 式):搜尋框 + Aa/正則切換 + 結果依檔分組,點命中開檔跳行。 */
+/**
+ * 搜尋面板(Eclipse Ctrl+H 式):搜尋框 + Aa/正則切換 + 結果依檔分組,點命中開檔跳行。
+ * 同時比對**路徑 / 檔名**(標「檔名」、排最前)與內容。
+ */
 function SearchPanel() {
   const c = useExplore();
   const totalHits = c.searchResults.reduce((n, f) => n + f.matches.length, 0);
+  const nameHits = c.searchResults.filter((f) => f.name).length;
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 }} data-loc="explore:search">
       <div style={{ display: 'flex', alignItems: 'center', gap: 4, marginBottom: 6 }}>
@@ -1636,7 +1641,7 @@ function SearchPanel() {
         <Input
           autoFocus
           size="small"
-          placeholder="搜尋檔案內容…"
+          placeholder="搜尋檔名或內容…"
           value={c.searchQ}
           onChange={(e) => c.setSearchQ(e.target.value)}
           onPressEnter={c.runSearch}
@@ -1672,7 +1677,7 @@ function SearchPanel() {
       {c.searchErr && <Alert type="error" message={c.searchErr} style={{ marginBottom: 6 }} />}
       {c.searchRan && !c.searchErr && (
         <Typography.Text type="secondary" style={{ fontSize: 11, marginBottom: 6 }}>
-          {c.searchResults.length} 個檔案 / {totalHits} 處命中{c.searchTruncated ? '(已達上限,結果截斷)' : ''}
+          {c.searchResults.length} 個檔案{nameHits ? `(${nameHits} 個檔名相符)` : ''} / {totalHits} 處內容命中{c.searchTruncated ? '(已達上限,結果截斷)' : ''}
         </Typography.Text>
       )}
       <div style={{ flex: 1, overflow: 'auto', minHeight: 0, margin: '0 -8px', padding: '0 8px' }} data-loc="explore:search:results">
@@ -1692,7 +1697,12 @@ function SearchPanel() {
               >
                 <FileOutlined style={{ color: '#888', flexShrink: 0 }} />
                 <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{f.path}</span>
-                <span style={{ color: 'var(--muted)', flexShrink: 0 }}>({f.matches.length})</span>
+                {f.name && (
+                  <Tag color="cyan" style={{ marginInlineEnd: 0, flexShrink: 0, fontSize: 10, lineHeight: '16px' }} data-loc="explore:search:name">
+                    檔名
+                  </Tag>
+                )}
+                {f.matches.length > 0 && <span style={{ color: 'var(--muted)', flexShrink: 0 }}>({f.matches.length})</span>}
               </div>
               {f.matches.map((m, i) => (
                 <div
