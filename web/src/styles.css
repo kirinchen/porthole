@@ -448,6 +448,21 @@ body {
   text-decoration: underline;
 }
 
+/* 對話列表的刪除鈕:hover 那列才出現(觸控裝置沒有 hover → 一直顯示)。 */
+.ph-chat-del {
+  opacity: 0;
+  color: var(--muted, #7d97a5);
+}
+.ph-chat-item:hover .ph-chat-del,
+.ph-chat-del:focus-visible {
+  opacity: 1;
+}
+@media (hover: none) {
+  .ph-chat-del {
+    opacity: 1;
+  }
+}
+
 /* 對話模式:左欄(列表)與對話之間的拖桿。做法同 tide 的 .cp-grip。 */
 .ph-chat-grip {
   flex: 0 0 auto;

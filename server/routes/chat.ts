@@ -4,6 +4,7 @@
  *  GET    /api/:repo/chat/threads           列 <repo>/doc/chat/*.md(含 title / link)
  *  GET    /api/:repo/chat/threads/:thread   讀某 thread
  *  POST   /api/:repo/chat/threads/:t/rename body {to?} → 手動改名 / 自動命名
+ *  DELETE /api/:repo/chat/threads/:thread   刪掉那條對話的檔(還在跑 → 409)
  *  GET    /api/:repo/chat/for-file?path=    某個檔的「預設對話」是哪一條(SPEC §4.2.1)
  *  GET    /api/:repo/chat/jobs/:thread      那輪還在跑嗎
  *  DELETE /api/:repo/chat/jobs/:thread      中斷那輪
@@ -236,6 +237,22 @@ export default async function chatRoutes(app: FastifyInstance) {
       } catch {
         return reply.code(404).send({ error: 'thread not found' });
       }
+    },
+  );
+
+  // 刪對話:只刪 doc/chat/<thread>.md(經 path-guard);那輪還在跑就拒絕,免得 onEnd 又把檔寫回來。
+  app.delete<{ Params: { repo: string; thread: string } }>(
+    '/api/:repo/chat/threads/:thread',
+    async (req, reply) => {
+      const name = safeThread(req.params.thread);
+      if (jobs.has(jobKey(req.params.repo, name))) return reply.code(409).send({ error: 'thread is running' });
+      const target = guard.resolveInRepo(req.params.repo, `${CHAT_DIR}/${name}.md`);
+      try {
+        await fs.unlink(target);
+      } catch {
+        return reply.code(404).send({ error: 'thread not found' });
+      }
+      return { ok: true };
     },
   );
 

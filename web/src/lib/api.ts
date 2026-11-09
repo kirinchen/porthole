@@ -156,6 +156,15 @@ export const api = {
     return (await r.json()) as { name: string; title?: string | null; link?: string | null };
   },
 
+  /** 刪掉那條對話的檔(還在跑 → 409)。 */
+  deleteThread: async (repo: string, name: string) => {
+    const r = await fetch(`/api/${repo}/chat/threads/${encodeURIComponent(name)}`, { method: 'DELETE' });
+    if (!r.ok) {
+      const b = (await r.json().catch(() => ({}))) as { error?: string };
+      throw new Error(b.error ?? `HTTP ${r.status}`);
+    }
+  },
+
   /** 某個檔的預設對話是哪一條(SPEC §4.2.1)。exists=false → 名字是建議值,還沒落檔。
    *  fresh=true:不要找既有的,給一個沒被占用的新名字(同一個檔要再開一條)。 */
   threadForFile: (repo: string, path: string, fresh = false) =>

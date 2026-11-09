@@ -20,7 +20,7 @@
  *     (後端重啟)才退回「檔尾是 Human turn」的猜測 + 檔案輪詢。
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Button, List, Spin, Alert, Typography, Popover, Modal, Input, Select, Tooltip } from 'antd';
+import { Button, List, Spin, Alert, Typography, Popover, Modal, Input, Select, Tooltip, Popconfirm, message } from 'antd';
 import {
   UnorderedListOutlined,
   EditOutlined,
@@ -30,6 +30,7 @@ import {
   FileTextOutlined,
   PlusOutlined,
   ReloadOutlined,
+  DeleteOutlined,
 } from '@ant-design/icons';
 import { api, type ThreadMeta, type ChatJob } from '../lib/api';
 import MentionTextArea from '../components/MentionTextArea';
@@ -545,6 +546,18 @@ export default function Chat({ repo, isActive, layout = 'panel', linkPath }: Pro
     setInput('');
   };
 
+  // 刪對話:刪檔後重列;刪的是目前這條 → 換成一條新的空對話。
+  const deleteThread = async (name: string) => {
+    try {
+      await api.deleteThread(repo, name);
+    } catch (e) {
+      message.error(`刪除失敗:${(e as Error).message}`);
+      return;
+    }
+    if (name === active) await newThread();
+    loadThreads();
+  };
+
   /** 複製某一則的 deep-link(`?thread=…&turn=N`,保留模式 hash)。 */
   const copyTurnLink = (n: number) => {
     const params = new URLSearchParams(location.search);
@@ -635,6 +648,7 @@ export default function Chat({ repo, isActive, layout = 'panel', linkPath }: Pro
               borderRadius: 6,
               display: 'block',
             }}
+            className="ph-chat-item"
             data-loc="chat:thread:item"
           >
             <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
@@ -643,6 +657,30 @@ export default function Chat({ repo, isActive, layout = 'panel', linkPath }: Pro
               </Typography.Text>
               {/* 多開時標出哪條還在跑(送出後切去別的對話也看得到) */}
               {streamingThreads.has(t.name) && <Spin size="small" data-loc="chat:thread:running" />}
+              {!streamingThreads.has(t.name) && (
+                <Popconfirm
+                  title="刪除這條對話?"
+                  description={`會刪掉 doc/chat/${t.name}.md`}
+                  okText="刪除"
+                  cancelText="取消"
+                  okButtonProps={{ danger: true }}
+                  onConfirm={(e) => {
+                    e?.stopPropagation();
+                    void deleteThread(t.name);
+                  }}
+                  onCancel={(e) => e?.stopPropagation()}
+                >
+                  <Button
+                    type="text"
+                    size="small"
+                    className="ph-chat-del"
+                    icon={<DeleteOutlined />}
+                    title="刪除這條對話"
+                    onClick={(e) => e.stopPropagation()}
+                    data-loc="chat:thread:item:delete"
+                  />
+                </Popconfirm>
+              )}
             </div>
             {t.link && (
               <span
