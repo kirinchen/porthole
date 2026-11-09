@@ -16,8 +16,8 @@
  *     對話拉走,下一則訊息就被寫進錯的檔案(2026-10 真的發生過)。
  *  3. **送出時綁定當下的 thread 名**(`const thread = active`),不要在 callback 裡讀 state。
  *  4. **草稿存在 onChange**,不要用 effect(換 thread 那一瞬間會把 A 的草稿存到 B 名下)。
- *  5. 跑著的那輪由後端 **job registry** 認定(關分頁再回來看得到、停得掉);registry 沒了
- *     (後端重啟)才退回「檔尾是 Human turn」的猜測 + 檔案輪詢。
+ *  5. 跑著的那輪由後端 **job registry** 認定(關分頁再回來看得到、停得掉)。registry 在
+ *     Assistant turn 落檔後才移除 → 「檔尾是 Human 且沒有 job」= 那輪死在後端重啟裡,標「已中斷」+ 重送。
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Button, List, Spin, Alert, Typography, Popover, Modal, Input, Select, Tooltip, Popconfirm, message } from 'antd';
@@ -69,9 +69,10 @@ interface Turn {
   at: string;
 }
 
-/** 等「後端仍在跑」那輪回覆的輪詢:5s 一次,最多 5 分鐘(claude -p 深度題目可跑數分鐘)。 */
+/** 等「後端仍在跑」那輪回覆的輪詢:5s 一次,job 沒了就停。 */
 const POLL_MS = 5000;
-const POLL_MAX = 60;
+/** 與後端 repairOrphan 補的那則一致。 */
+const ORPHAN_NOTE = '_(⚠️ 後端重啟,這輪已中斷,沒有回覆)_';
 
 /** URL `?thread=` → thread 名(reload 回到同一條對話)。 */
 function threadFromUrl(): string | null {
@@ -143,8 +144,6 @@ export default function Chat({ repo, isActive, layout = 'panel', linkPath }: Pro
   const streaming = streamingThreads.has(active);
   // 後端 job registry 說這條還在跑(= 別的分頁 / 重整前送出的那輪)。
   const [job, setJob] = useState<ChatJob | null>(null);
-  // registry 查不到(後端重啟過)但檔尾是 Human turn → 可能還在跑,退回檔案輪詢。
-  const [pendingReply, setPendingReply] = useState(false);
   // 送出後「送出」鈕原地換成「中斷」:手機連點 / 多碰一下就會打到中斷(game-lab 實際發生過)。
   // 送出後 STOP_GUARD_MS 內中斷鈕先 disabled。
   const [stopGuard, setStopGuard] = useState(false);
@@ -191,6 +190,14 @@ export default function Chat({ repo, isActive, layout = 'panel', linkPath }: Pro
       const meta = threads.find((t) => t.name === name);
       setActiveTitle(meta?.title ?? null);
       setActiveLink(meta?.link ?? null);
+      // 跑著的那輪:先問後端 registry(權威)。先問再設 turns —— 否則檔尾是 Human 的那一瞬間
+      // 會先被判成「已中斷」閃一下。
+      let running: ChatJob | null = null;
+      try {
+        running = (await api.chatJob(repo, name)).job;
+      } catch {
+        /* 問不到 → 當作沒有 */
+      }
       let parsed: Turn[] = [];
       try {
         const r = await api.thread(repo, name);
@@ -200,15 +207,9 @@ export default function Chat({ repo, isActive, layout = 'panel', linkPath }: Pro
       } catch {
         setTurns([]); // 新對話(還沒落檔)
       }
-      // 跑著的那輪:先問後端 registry(權威)。問不到才看「檔尾是 Human turn」。
-      let running: ChatJob | null = null;
-      try {
-        running = (await api.chatJob(repo, name)).job;
-      } catch {
-        /* 問不到 → 當作沒有 */
-      }
+      // 檔尾是 Human 但 job=null → 那輪已經沒了(後端在 Assistant turn 落檔後才移出 registry),
+      // 由下面的 orphaned 標「已中斷」,不再輪詢。
       setJob(running);
-      setPendingReply(!running && parsed.length > 0 && parsed[parsed.length - 1].role === 'human');
     },
     [repo, threads],
   );
@@ -231,7 +232,6 @@ export default function Chat({ repo, isActive, layout = 'panel', linkPath }: Pro
       setActive('default');
       setActiveTitle(null);
       setActiveLink(null);
-      setPendingReply(false);
       setJob(null);
     }
     loadThreads();
@@ -270,7 +270,6 @@ export default function Chat({ repo, isActive, layout = 'panel', linkPath }: Pro
           setActiveTitle(null);
           setActiveLink(linkPath);
           setTurns([]);
-          setPendingReply(false);
           setJob(null);
           setInput(loadDraft(draftKey(repo, r.name)));
         }
@@ -330,14 +329,15 @@ export default function Chat({ repo, isActive, layout = 'panel', linkPath }: Pro
    * append 到檔案。重新 attach 串流(回看逐字輸出)要後端緩衝輸出,那是厚的那層,沒做。
    * 本畫面自己在串流時不輪詢(SSE 已經在餵畫面)。
    */
-  const watching = !streaming && (job !== null || pendingReply);
+  const watching = !streaming && job !== null;
+  /** 檔尾停在 Human、後端也沒有那輪 → 那輪死在後端重啟裡,不會再有回覆了。 */
+  const lastTurn = turns[turns.length - 1];
+  const orphaned = !streaming && !job && lastTurn?.role === 'human';
   useEffect(() => {
     if (!watching) return;
-    let tries = 0;
     let stopped = false;
     const timer = setInterval(() => {
       if (stopped) return;
-      tries += 1;
       void (async () => {
         try {
           const [{ content }, { job: j }] = await Promise.all([
@@ -349,14 +349,10 @@ export default function Chat({ repo, isActive, layout = 'panel', linkPath }: Pro
           setTurns(parsed);
           setJob(j);
           const done = parsed.length > 0 && parsed[parsed.length - 1].role === 'assistant';
-          if (!j && done) {
-            setPendingReply(false);
-            loadThreads(); // 後端可能也在這輪之後自動命名了
-          } else if (!j && tries >= POLL_MAX) {
-            setPendingReply(false);
-          }
+          // job 沒了 → watching 停;沒落 Assistant turn 的由 orphaned 標「已中斷」
+          if (!j && done) loadThreads(); // 後端可能也在這輪之後自動命名了
         } catch {
-          if (tries >= POLL_MAX) setPendingReply(false);
+          /* 下一拍再試 */
         }
       })();
     }, POLL_MS);
@@ -422,20 +418,28 @@ export default function Chat({ repo, isActive, layout = 'panel', linkPath }: Pro
     setRenameOpen(false);
   };
 
-  const send = async () => {
-    const prompt = input.trim();
+  /** resend 有給 → 重送那則(不動輸入框裡的草稿)。 */
+  const send = async (resend?: string) => {
+    const prompt = (resend ?? input).trim();
     if (!prompt || streaming) return;
     const thread = active; // 這一輪綁定的 thread:送出後使用者可能切到別的對話
     const firstTurn = turns.length === 0; // 首輪 → 回覆後請 agent 依主題命名
     const link = activeLink ?? (layout === 'panel' ? (linkPath ?? null) : null);
-    setInput('');
-    clearDraft(draftKey(repo, thread));
+    if (resend === undefined) {
+      setInput('');
+      clearDraft(draftKey(repo, thread));
+    }
     setErr(null);
-    setPendingReply(false); // 這輪有自己的 SSE,輪詢交棒給 streaming
     setJob(null);
     setHighlight(null);
     const at = new Date().toISOString();
-    setTurns((t) => [...t, { role: 'human', text: prompt, at }, { role: 'assistant', text: '', at }]);
+    // 上一輪沒回覆就斷了(orphaned)→ 後端會先補一則「後端重啟,已中斷」,畫面同步。
+    setTurns((t) => [
+      ...t,
+      ...(t[t.length - 1]?.role === 'human' ? [{ role: 'assistant' as const, text: ORPHAN_NOTE, at }] : []),
+      { role: 'human', text: prompt, at },
+      { role: 'assistant', text: '', at },
+    ]);
     setStreamingThreads((s) => new Set(s).add(thread));
     setStopGuard(true);
     window.setTimeout(() => setStopGuard(false), STOP_GUARD_MS);
@@ -540,7 +544,6 @@ export default function Chat({ repo, isActive, layout = 'panel', linkPath }: Pro
     setActiveTitle(null);
     setActiveLink(linked);
     setTurns([]);
-    setPendingReply(false);
     setJob(null);
     setHighlight(null);
     setInput('');
@@ -793,34 +796,47 @@ export default function Chat({ repo, isActive, layout = 'panel', linkPath }: Pro
 
       <div style={{ flex: 1, minHeight: 0, overflow: 'auto', padding: 12 }} data-loc="chat:messages">
         {err && <Alert type="error" message={err} closable onClose={() => setErr(null)} style={{ marginBottom: 8 }} />}
-        {(job || pendingReply) && !streaming && (
+        {job && !streaming && (
           <Alert
             type="info"
             showIcon
             icon={<Spin size="small" />}
-            message={
-              job
-                ? `這輪仍在後端執行(${new Date(job.startedAt).toLocaleTimeString()} 起${
-                    [job.model, job.effort].filter(Boolean).join(' · ')
-                      ? `,${[job.model, job.effort].filter(Boolean).join(' · ')}`
-                      : ''
-                  })—— 回覆寫進檔案就會自動出現`
-                : '這輪可能仍在後端執行(重整過頁面,或切去了別的對話)—— 回覆寫進檔案就會自動出現'
-            }
+            message={`這輪仍在後端執行(${new Date(job.startedAt).toLocaleTimeString()} 起${
+              [job.model, job.effort].filter(Boolean).join(' · ')
+                ? `,${[job.model, job.effort].filter(Boolean).join(' · ')}`
+                : ''
+            })—— 回覆寫進檔案就會自動出現`}
             action={
               <>
                 <Button size="small" icon={<ReloadOutlined />} onClick={() => void openThread(active)} data-loc="chat:pending:reload">
                   重讀
                 </Button>
-                {job && (
-                  <Button size="small" danger icon={<StopOutlined />} onClick={() => void stop()} data-loc="chat:pending:stop">
-                    中斷
-                  </Button>
-                )}
+                <Button size="small" danger icon={<StopOutlined />} onClick={() => void stop()} data-loc="chat:pending:stop">
+                  中斷
+                </Button>
               </>
             }
             style={{ marginBottom: 8 }}
             data-loc="chat:pending"
+          />
+        )}
+        {orphaned && (
+          <Alert
+            type="warning"
+            showIcon
+            message="這輪沒有回覆 —— 後端在回覆前重啟,這輪已中斷"
+            action={
+              <>
+                <Button size="small" icon={<ReloadOutlined />} onClick={() => void openThread(active)} data-loc="chat:orphan:reload">
+                  重讀
+                </Button>
+                <Button size="small" type="primary" icon={<SendOutlined />} onClick={() => void send(lastTurn.text)} data-loc="chat:orphan:resend">
+                  重送
+                </Button>
+              </>
+            }
+            style={{ marginBottom: 8 }}
+            data-loc="chat:orphan"
           />
         )}
         {turns.length === 0 && !job && (

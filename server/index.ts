@@ -14,7 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { PathGuardError, guard } from './lib/path-guard.ts';
 import { untrustedApiRequest } from './lib/sandbox.ts';
 import fsRoutes from './routes/fs.ts';
-import chatRoutes from './routes/chat.ts';
+import chatRoutes, { shutdownJobs } from './routes/chat.ts';
 import d2Routes from './routes/d2.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -71,6 +71,14 @@ if (fs.existsSync(WEB_DIST)) {
   });
 } else {
   app.log.warn(`web/dist 不存在(${WEB_DIST});dev 模式請用 vite。`);
+}
+
+// 重啟 / 停止(systemctl 送 SIGTERM):先替跑著的 chat 輪落「後端重啟,已中斷」再退出,
+// 否則檔尾停在 Human turn、前端一直以為還在等。
+for (const sig of ['SIGTERM', 'SIGINT'] as const) {
+  process.once(sig, () => {
+    void shutdownJobs().finally(() => process.exit(0));
+  });
 }
 
 try {

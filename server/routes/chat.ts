@@ -50,7 +50,9 @@ function nowIso(): string {
  * SSE 連線隨 reload 斷掉,但後端那趟 claude -p 還在跑。只靠「檔尾是 Human turn」
  * 去猜(前端的 fallback)看不出是真的在跑還是當掉了,也沒辦法中斷。所以在記憶體
  * 記一份 in-flight 表:開 thread / 重整 / 另一台瀏覽器進來都問得到,也殺得掉。
- * 後端重啟 → 表隨記憶體消失(那支子程序也跟著死),前端退回檔案輪詢。
+ * 後端重啟 → 表隨記憶體消失(那支子程序也跟著死)。正常關機(SIGTERM)時 shutdownJobs
+ * 先替每輪落一則「後端重啟,已中斷」;被 SIGKILL 等來不及寫的,下一次送出時 repairOrphan 補上。
+ * 因為 jobs.delete 在 Assistant turn 落檔「之後」,「檔尾是 Human 且 job=null」= 那輪已經沒了。
  * ------------------------------------------------------------------ */
 interface Job {
   state: 'running';
@@ -60,6 +62,13 @@ interface Job {
   run: ClaudeRun;
   /** 被 DELETE 中斷過 → 落檔時標「已中斷」,不寫成一則空的 Assistant turn。 */
   aborted?: boolean;
+  /** 後端正在關機 → 落檔標「後端重啟,已中斷」。 */
+  restarting?: boolean;
+  /** 已寫出這輪的 Assistant turn(onEnd 與 shutdownJobs 誰先寫誰算,不重複)。 */
+  finalized?: boolean;
+  /** 目前收到的輸出(關機時要落檔)。 */
+  out: string;
+  file: string;
 }
 const jobs = new Map<string, Job>();
 const jobKey = (repo: string, thread: string) => `${repo}\u0000${thread}`;
@@ -71,9 +80,41 @@ function jobView(j: Job | undefined) {
 }
 
 /** 落檔的 Assistant 內容:被中斷的輪標「已中斷」(沒任何輸出時不留一則空 turn)。 */
-function assistantText(text: string, aborted: boolean): string {
+function assistantText(text: string, aborted: boolean, why = '已中斷'): string {
   if (!aborted) return text;
-  return text.trim() ? `${text}\n\n_(已中斷)_` : '_(已中斷,沒有回覆)_';
+  return text.trim() ? `${text}\n\n_(${why})_` : `_(${why},沒有回覆)_`;
+}
+
+const RESTART_NOTE = '⚠️ 後端重啟,這輪已中斷';
+
+/** 落這輪的 Assistant turn(只寫一次)。 */
+async function finalizeJob(job: Job): Promise<string> {
+  const text = job.restarting
+    ? assistantText(job.out, true, RESTART_NOTE)
+    : assistantText(job.out, !!job.aborted);
+  if (job.finalized) return text;
+  job.finalized = true;
+  try {
+    await fs.appendFile(job.file, `\n## 🤖 Assistant · ${nowIso()}\n\n${text}\n`);
+  } catch {
+    /* 寫檔失敗不阻斷回應 */
+  }
+  return text;
+}
+
+/** 關機前:替每輪還在跑的落一則「後端重啟,已中斷」(index.ts 的 SIGTERM handler 呼叫)。 */
+export async function shutdownJobs(): Promise<void> {
+  const all = [...jobs.values()];
+  for (const j of all) j.restarting = true;
+  await Promise.all(all.map(finalizeJob));
+}
+
+/** 檔尾停在 Human turn(且沒有 job)= 上一輪死在後端重啟裡、沒落 Assistant turn → 補一則。 */
+export function repairOrphan(raw: string): string | null {
+  const heads = [...raw.matchAll(/^## (🧑 Human|🤖 Assistant)/gm)];
+  const last = heads[heads.length - 1];
+  if (!last || !last[1].startsWith('🧑')) return null;
+  return `\n## 🤖 Assistant · ${nowIso()}\n\n_(${RESTART_NOTE},沒有回覆)_\n`;
 }
 
 /**
@@ -356,6 +397,13 @@ export default async function chatRoutes(app: FastifyInstance) {
       /* 新 thread,無上文 */
     }
 
+    // 上一輪沒落 Assistant turn(後端重啟殺掉)→ 先補一則,本輪的 Human 才不會接在 Human 後面。
+    const orphan = repairOrphan(priorRaw);
+    if (orphan) {
+      await fs.appendFile(file, orphan);
+      priorRaw += orphan;
+    }
+
     // 綁檔的 thread:確保 link 註記在檔裡(第一次送出時寫進去;檔名只是給人看的)。
     if (link && readLink(priorRaw) !== link) {
       priorRaw = setLink(priorRaw, link);
@@ -390,7 +438,7 @@ export default async function chatRoutes(app: FastifyInstance) {
     const agents = mentionedAgents(prompt, await listRepos(), repo);
     const full = (link ? linkContext(repo, link) : '') + agentContext(agents) + body;
     const run = runClaude(full, cwd, { yolo: true, model, effort });
-    const job: Job = { state: 'running', startedAt: Date.now(), model, effort, run };
+    const job: Job = { state: 'running', startedAt: Date.now(), model, effort, run, out: '', file };
     jobs.set(key, job);
 
     // **client 斷線不 kill 子程序**:關分頁 / 重整 / 切去別的 thread 都要讓這輪跑完並 append
@@ -399,19 +447,18 @@ export default async function chatRoutes(app: FastifyInstance) {
 
     run.onChunk((text) => {
       assistant += text;
+      job.out = assistant;
       send('delta', { text });
     });
     run.onError((text) => send('stderr', { text }));
 
     await new Promise<void>((resolve) => {
       run.onEnd(async (code) => {
-        jobs.delete(key);
-        try {
-          await fs.appendFile(file, `\n## 🤖 Assistant · ${nowIso()}\n\n${assistantText(assistant, !!job.aborted)}\n`);
-        } catch {
-          /* 寫檔失敗不阻斷回應 */
-        }
-        send('done', { code, aborted: !!job.aborted, text: assistantText(assistant, !!job.aborted) });
+        job.out = assistant;
+        const text = await finalizeJob(job);
+        jobs.delete(key); // 落檔「之後」才移出 registry(見檔頭 job registry 註解)
+        const aborted = !!job.aborted || !!job.restarting;
+        send('done', { code, aborted, text });
         try {
           reply.raw.end();
         } catch {
