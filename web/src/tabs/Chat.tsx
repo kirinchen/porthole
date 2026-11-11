@@ -210,6 +210,7 @@ export default function Chat({ repo, isActive, layout = 'panel', linkPath }: Pro
       // 檔尾是 Human 但 job=null → 那輪已經沒了(後端在 Assistant turn 落檔後才移出 registry),
       // 由下面的 orphaned 標「已中斷」,不再輪詢。
       setJob(running);
+      api.markSeen(repo, name); // 打開 = 看過(seamount 收件匣的 awaiting 據此收掉)
     },
     [repo, threads],
   );
@@ -350,7 +351,10 @@ export default function Chat({ repo, isActive, layout = 'panel', linkPath }: Pro
           setJob(j);
           const done = parsed.length > 0 && parsed[parsed.length - 1].role === 'assistant';
           // job 沒了 → watching 停;沒落 Assistant turn 的由 orphaned 標「已中斷」
-          if (!j && done) loadThreads(); // 後端可能也在這輪之後自動命名了
+          if (!j && done) {
+            loadThreads(); // 後端可能也在這輪之後自動命名了
+            if (document.visibilityState === 'visible') api.markSeen(repo, active);
+          }
         } catch {
           /* 下一拍再試 */
         }
@@ -361,6 +365,15 @@ export default function Chat({ repo, isActive, layout = 'panel', linkPath }: Pro
       clearInterval(timer);
     };
   }, [watching, repo, active, loadThreads]);
+
+  // 分頁切回來時正開著這條 → 算看過(回覆可能是在分頁背景時寫完的)
+  useEffect(() => {
+    const onVis = () => {
+      if (document.visibilityState === 'visible' && active && turns.length > 0) api.markSeen(repo, active);
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => document.removeEventListener('visibilitychange', onVis);
+  }, [repo, active, turns.length]);
 
   // 打字就存草稿(debounce 400ms)。刻意做在 onChange 而非 useEffect —— 見檔頭第 4 點。
   const saveTimer = useRef<number | undefined>(undefined);
@@ -486,6 +499,8 @@ export default function Chat({ repo, isActive, layout = 'panel', linkPath }: Pro
           console.warn('[claude stderr]', (data as { text: string }).text);
         }
       });
+      // 回覆寫完時人正看著這條 → 算看過(先記再改名,改名時 seen 跟著搬)
+      if (activeThreadRef.current === thread && document.visibilityState === 'visible') api.markSeen(repo, thread);
       // 首輪結束且還是自動名(`thread-<ts>` / 綁檔的 `chat-…`)→ 讓 agent 依主題改名
       if (firstTurn && (/^thread-\d+$/.test(thread) || thread.startsWith('chat-'))) {
         try {

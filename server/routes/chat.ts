@@ -9,6 +9,8 @@
  *  GET    /api/:repo/chat/jobs/:thread      那輪還在跑嗎
  *  DELETE /api/:repo/chat/jobs/:thread      中斷那輪
  *  GET    /api/chat/engine                  可選的 model / effort(前端 ⚙ 用)
+ *  GET    /api/chat/summary                 統一收件匣來源(seamount,Tide #228 契約 v1):全部 repo 的串
+ *  POST   /api/:repo/chat/threads/:t/seen   Owner 打開 / 看著這條 → seen = now
  *
  * 寫入面收斂(SPEC §2):Chat 只寫 <repo>/doc/chat/,經 path-guard。
  * 紀錄格式:檔首一行 H1 = **顯示標題**(可中文),綁檔的再加一行 link 註記,
@@ -35,6 +37,8 @@ import {
   mentionedAgents,
   agentContext,
 } from '../lib/chat-link.ts';
+import { parseTurns, shortText, inboxState, type SummaryTurn } from '../lib/chat-summary.ts';
+import { seenStore } from '../lib/chat-seen.ts';
 
 const CHAT_DIR = 'doc/chat';
 /** 檔頭讀多少就夠拿到 title + link(列表可能幾十個檔,不為兩行把整檔讀進來)。 */
@@ -211,6 +215,19 @@ async function listThreads(repoRoot: string): Promise<ThreadRow[]> {
   return rows;
 }
 
+/** 收件匣摘要用的解析快取:檔沒變(mtime + size)就不重讀 —— 收件匣 timeout 4 秒,全 repo 掃要快。 */
+const summaryCache = new Map<string, { mtime: number; size: number; title: string | null; turns: SummaryTurn[] }>();
+
+async function summaryRow(file: string) {
+  const st = await fs.stat(file);
+  const hit = summaryCache.get(file);
+  if (hit && hit.mtime === st.mtimeMs && hit.size === st.size) return { ...hit, mtime: st.mtimeMs };
+  const md = await fs.readFile(file, 'utf8');
+  const row = { mtime: st.mtimeMs, size: st.size, title: readH1(md), turns: parseTurns(md) };
+  summaryCache.set(file, row);
+  return row;
+}
+
 /** basePath 下的 repo(= 可 tag 的 agent),規則同 `GET /api/repos`。 */
 async function listRepos(): Promise<string[]> {
   try {
@@ -232,6 +249,62 @@ function relPath(raw: unknown): string | null {
 export default async function chatRoutes(app: FastifyInstance) {
   // ⚙ 可選的 model / effort(白名單;前端只畫下拉,不自己編清單)。
   app.get('/api/chat/engine', async () => ({ engine: 'claude', models: MODELS, efforts: EFFORTS }));
+
+  /**
+   * 統一收件匣來源(seamount 拉,Tide #228 契約 v1)。唯讀、零 LLM。
+   * 列所有 repo 的 doc/chat/*.md(同對話列表;刪掉的檔自然不列)。任一條出錯就跳過那條,
+   * 不讓一個壞檔把整個 porthole 判成 unknown。
+   */
+  app.get('/api/chat/summary', async (req) => {
+    const origin = `${req.protocol}://${req.headers.host ?? `${req.hostname}`}`;
+    const rows: { key: string; repo: string; name: string; title: string | null; turns: SummaryTurn[]; updated: string }[] = [];
+    for (const repo of await listRepos()) {
+      let dir: string;
+      let names: string[];
+      try {
+        dir = guard.resolveInRepo(repo, CHAT_DIR); // 經 path-guard(doc/chat 是 symlink 逃出去 → 不列)
+        names = await fs.readdir(dir);
+      } catch {
+        continue;
+      }
+      for (const n of names) {
+        if (!n.endsWith('.md')) continue;
+        const name = n.slice(0, -3);
+        try {
+          const r = await summaryRow(path.join(dir, n));
+          const lastAt = r.turns[r.turns.length - 1]?.at;
+          const updated = lastAt ?? new Date(r.mtime).toISOString();
+          rows.push({ key: `${repo}/${name}`, repo, name, title: r.title, turns: r.turns, updated });
+        } catch {
+          /* 列完被刪 / 讀不到 → 不列 */
+        }
+      }
+    }
+    seenStore.backfill(rows);
+    const threads = rows.map((r) => {
+      const seen = seenStore.get(r.key);
+      return {
+        id: r.key,
+        title: r.title || r.name,
+        url: `${origin}/${encodeURIComponent(r.repo)}?thread=${encodeURIComponent(r.name)}#chat`,
+        state: inboxState(r.turns, jobs.has(jobKey(r.repo, r.name)), r.updated, seen),
+        updated_at: r.updated,
+        seen_at: seen,
+        last: r.turns.slice(-2).map((t) => ({ role: t.role, text: shortText(t.text), at: t.at })),
+      };
+    });
+    threads.sort((a, b) => (a.updated_at < b.updated_at ? 1 : a.updated_at > b.updated_at ? -1 : 0));
+    return { source: 'porthole', as_of: nowIso(), threads };
+  });
+
+  // Owner 在 porthole 打開 / 看著這條 → seen = now(收件匣據此把 awaiting 收掉)。
+  app.post<{ Params: { repo: string; thread: string } }>(
+    '/api/:repo/chat/threads/:thread/seen',
+    async (req) => {
+      guard.repoRoot(req.params.repo); // repo 名也過 path-guard
+      return { seen_at: seenStore.mark(`${req.params.repo}/${safeThread(req.params.thread)}`) };
+    },
+  );
 
   app.get<{ Params: { repo: string } }>('/api/:repo/chat/threads', async (req) => ({
     threads: await listThreads(guard.repoRoot(req.params.repo)),
@@ -360,6 +433,7 @@ export default async function chatRoutes(app: FastifyInstance) {
         const target = guard.resolveInRepo(repo, `${CHAT_DIR}/${candidate}.md`);
         if (!existsSync(target)) {
           await fs.rename(oldFile, target);
+          seenStore.move(`${repo}/${oldName}`, `${repo}/${candidate}`);
           return { name: candidate, title: title || readH1(content), link };
         }
         name = `${base}-${i}`;

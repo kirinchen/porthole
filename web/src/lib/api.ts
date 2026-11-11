@@ -156,6 +156,11 @@ export const api = {
     return (await r.json()) as { name: string; title?: string | null; link?: string | null };
   },
 
+  /** Owner 看著這條 → seen = now(seamount 統一收件匣的 awaiting 據此收掉)。失敗不重要,吞掉。 */
+  markSeen: (repo: string, name: string) => {
+    void fetch(`/api/${repo}/chat/threads/${encodeURIComponent(name)}/seen`, { method: 'POST' }).catch(() => {});
+  },
+
   /** 刪掉那條對話的檔(還在跑 → 409)。 */
   deleteThread: async (repo: string, name: string) => {
     const r = await fetch(`/api/${repo}/chat/threads/${encodeURIComponent(name)}`, { method: 'DELETE' });

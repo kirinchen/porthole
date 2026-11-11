@@ -262,6 +262,13 @@ Node 走 nvm 管理。前端 strict TS,`no-explicit-any` 比照 InRay 從嚴。
 
 ---
 
+
+#### 4.2.2 統一收件匣來源(seamount,Tide #228 契約 v1)
+
+- `GET /api/chat/summary` → `{source:"porthole", as_of, threads:[…]}`:掃 basePath 下所有 repo 的 `doc/chat/*.md`(經 path-guard,同對話列表;刪掉的檔自然不列)。唯讀、零 LLM;解析結果依 mtime+size 快取(實測 165 條、熱 66ms / 冷 211ms,收件匣 timeout 4 秒)。
+- 每條:`id = "<repo>/<thread>"`、`title`(H1,沒有退檔名)、`url = <請求的 origin>/<repo>?thread=<name>#chat`、`state`、`updated_at`(最後一則 turn 的時間,沒有 turn → 檔案 mtime)、`seen_at`、`last`(最後兩則 `{role:user|assistant, text:前 80 字, at}`)。
+- `state`:running(job registry 有)> error(檔尾停在 Human 卻沒有 job = 那輪已死;或最後一則是「⚠️ 後端重啟,已中斷」)> awaiting(最後一則 assistant 且 seen_at 空或早於 updated_at)> idle。沒有 turn 的檔(寫進 doc/chat 的筆記)→ idle、`last: []`。
+- `seen_at`:porthole 自己記在 `~/.local/state/porthole/seen.json`(不寫進 repo)。前端打開對話、回覆寫完時人正看著、分頁切回來時 → `POST /api/:repo/chat/threads/:thread/seen`。改名 seen 跟著搬。第一次上線(檔不存在)把現有的串一次補成 seen = updated,不洪水。
 ## 5. DevPick(Ctrl+F12)
 
 - 完整移植 `doc/Wiki/guides/dev-pick-locator.md` 的 React 實作。
