@@ -172,7 +172,11 @@ interface ThreadRow {
   mtime: number;
   title: string | null;
   link: string | null;
+  /** 檔頭有 Human / Assistant turn。沒有 = 寫進 doc/chat 的筆記等,列表與收件匣都不列。 */
+  hasTurns: boolean;
 }
+
+const TURN_HEAD = /^## (🧑 Human|🤖 Assistant)/m;
 
 /** 讀每個 thread 的檔頭,取 title(H1)與 link 註記。讀不到 → 兩者皆 null。 */
 async function listThreads(repoRoot: string): Promise<ThreadRow[]> {
@@ -195,6 +199,7 @@ async function listThreads(repoRoot: string): Promise<ThreadRow[]> {
     }
     let title: string | null = null;
     let link: string | null = null;
+    let hasTurns = false;
     try {
       const fh = await fs.open(file, 'r');
       try {
@@ -203,13 +208,14 @@ async function listThreads(repoRoot: string): Promise<ThreadRow[]> {
         const head = buf.subarray(0, bytesRead).toString('utf8');
         title = readH1(head);
         link = readLink(head);
+        hasTurns = TURN_HEAD.test(head);
       } finally {
         await fh.close();
       }
     } catch {
       /* 讀不到檔頭 → 前端退回顯示檔名 */
     }
-    rows.push({ name: n.slice(0, -3), mtime: st.mtimeMs, title, link });
+    rows.push({ name: n.slice(0, -3), mtime: st.mtimeMs, title, link, hasTurns });
   }
   rows.sort((a, b) => b.mtime - a.mtime);
   return rows;
@@ -252,7 +258,7 @@ export default async function chatRoutes(app: FastifyInstance) {
 
   /**
    * 統一收件匣來源(seamount 拉,Tide #228 契約 v1)。唯讀、零 LLM。
-   * 列所有 repo 的 doc/chat/*.md(同對話列表;刪掉的檔自然不列)。任一條出錯就跳過那條,
+   * 列所有 repo 的 doc/chat/*.md 裡有對話的(同對話列表;刪掉的檔自然不列)。任一條出錯就跳過那條,
    * 不讓一個壞檔把整個 porthole 判成 unknown。
    */
   app.get('/api/chat/summary', async (req) => {
@@ -272,6 +278,7 @@ export default async function chatRoutes(app: FastifyInstance) {
         const name = n.slice(0, -3);
         try {
           const r = await summaryRow(path.join(dir, n));
+          if (!r.turns.length) continue; // 沒有對話的檔不列(同對話列表)
           const lastAt = r.turns[r.turns.length - 1]?.at;
           const updated = lastAt ?? new Date(r.mtime).toISOString();
           rows.push({ key: `${repo}/${name}`, repo, name, title: r.title, turns: r.turns, updated });
@@ -306,8 +313,10 @@ export default async function chatRoutes(app: FastifyInstance) {
     },
   );
 
+  // 只列真的有對話的檔;沒有 turn 的(筆記誤放 doc/chat)在檔案模式照樣看得到。
+  // listThreads 本身不濾:改名 / 新名字防撞要看到全部檔。
   app.get<{ Params: { repo: string } }>('/api/:repo/chat/threads', async (req) => ({
-    threads: await listThreads(guard.repoRoot(req.params.repo)),
+    threads: (await listThreads(guard.repoRoot(req.params.repo))).filter((t) => t.hasTurns),
   }));
 
   /**
