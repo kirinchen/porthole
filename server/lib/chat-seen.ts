@@ -4,14 +4,10 @@
  * key = "<repo>/<thread>"。
  */
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
+import { stateDir } from './state-dir.ts';
 
-const FILE = path.join(
-  process.env.XDG_STATE_HOME || path.join(os.homedir(), '.local', 'state'),
-  'porthole',
-  'seen.json',
-);
+const FILE = path.join(stateDir(), 'seen.json');
 
 let cache: Record<string, string> | null = null;
 /** 檔案不存在 = 第一次上線 → 呼叫端把現有的串全補成已讀(不洪水)。 */

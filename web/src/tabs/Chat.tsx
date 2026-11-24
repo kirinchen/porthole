@@ -18,6 +18,8 @@
  *  4. **草稿存在 onChange**,不要用 effect(換 thread 那一瞬間會把 A 的草稿存到 B 名下)。
  *  5. 跑著的那輪由後端 **job registry** 認定(關分頁再回來看得到、停得掉)。registry 在
  *     Assistant turn 落檔後才移除 → 「檔尾是 Human 且沒有 job」= 那輪死在後端重啟裡,標「已中斷」+ 重送。
+ *  6. **綁了終端機 session 的對話**(`binding`,SPEC §4.2.3)例外:回覆是終端機那邊寫進檔的,檔尾停在
+ *     Human = 「等那邊回」;送出可能被拒(409 + code)→ 那則要放回輸入框,不能吞掉。
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Button, List, Spin, Alert, Typography, Popover, Modal, Input, Select, Tooltip, Popconfirm, message } from 'antd';
@@ -32,7 +34,7 @@ import {
   ReloadOutlined,
   DeleteOutlined,
 } from '@ant-design/icons';
-import { api, type ThreadMeta, type ChatJob } from '../lib/api';
+import { api, type ThreadMeta, type ChatJob, type ChatBinding } from '../lib/api';
 import MentionTextArea from '../components/MentionTextArea';
 import Markdown from '../components/Markdown';
 import { copyText } from '../lib/clipboard';
@@ -71,6 +73,8 @@ interface Turn {
 
 /** 等「後端仍在跑」那輪回覆的輪詢:5s 一次,job 沒了就停。 */
 const POLL_MS = 5000;
+/** 綁了終端機 session 的對話一直輪詢:那邊講的話不用重整就出現(SPEC §4.2.3)。 */
+const BOUND_POLL_MS = 3000;
 /** 與後端 repairOrphan 補的那則一致。 */
 const ORPHAN_NOTE = '_(⚠️ 後端重啟,這輪已中斷,沒有回覆)_';
 
@@ -148,6 +152,12 @@ export default function Chat({ repo, isActive, layout = 'panel', linkPath }: Pro
   // 送出後 STOP_GUARD_MS 內中斷鈕先 disabled。
   const [stopGuard, setStopGuard] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  // 這條對話綁的終端機 session(後端看綁定表回的);null = 沒綁。
+  const [binding, setBinding] = useState<ChatBinding | null>(null);
+  // 送進終端機時那邊正忙 → 提示「排在它這一輪後面」;檔案有新內容就收掉。
+  const [queued, setQueued] = useState(false);
+  // 上次讀到的檔案內容:輪詢沒變就不動畫面(否則每 3 秒把人捲到底)。
+  const contentRef = useRef<string | null>(null);
   const [listOpen, setListOpen] = useState(false);
   const [renameOpen, setRenameOpen] = useState(false);
   const [renameVal, setRenameVal] = useState('');
@@ -202,11 +212,16 @@ export default function Chat({ repo, isActive, layout = 'panel', linkPath }: Pro
       try {
         const r = await api.thread(repo, name);
         parsed = parseThread(r.content);
+        contentRef.current = r.content;
         setTurns(parsed);
+        setBinding(r.binding ?? null);
         setActiveLink(parseLink(r.content) ?? meta?.link ?? null);
       } catch {
         setTurns([]); // 新對話(還沒落檔)
+        setBinding(null);
+        contentRef.current = null;
       }
+      setQueued(false);
       // 檔尾是 Human 但 job=null → 那輪已經沒了(後端在 Assistant turn 落檔後才移出 registry),
       // 由下面的 orphaned 標「已中斷」,不再輪詢。
       setJob(running);
@@ -234,6 +249,7 @@ export default function Chat({ repo, isActive, layout = 'panel', linkPath }: Pro
       setActiveTitle(null);
       setActiveLink(null);
       setJob(null);
+      setBinding(null);
     }
     loadThreads();
   }, [repo, loadThreads]);
@@ -272,6 +288,7 @@ export default function Chat({ repo, isActive, layout = 'panel', linkPath }: Pro
           setActiveLink(linkPath);
           setTurns([]);
           setJob(null);
+          setBinding(null);
           setInput(loadDraft(draftKey(repo, r.name)));
         }
       })
@@ -330,28 +347,44 @@ export default function Chat({ repo, isActive, layout = 'panel', linkPath }: Pro
    * append 到檔案。重新 attach 串流(回看逐字輸出)要後端緩衝輸出,那是厚的那層,沒做。
    * 本畫面自己在串流時不輪詢(SSE 已經在餵畫面)。
    */
-  const watching = !streaming && job !== null;
+  const bound = binding !== null;
+  const watching = !streaming && (job !== null || bound);
   /** 檔尾停在 Human、後端也沒有那輪 → 那輪死在後端重啟裡,不會再有回覆了。 */
   const lastTurn = turns[turns.length - 1];
-  const orphaned = !streaming && !job && lastTurn?.role === 'human';
+  const unanswered = !streaming && !job && lastTurn?.role === 'human';
+  /** 綁著、session 還開著 → 是在等終端機那邊回,不是死了。 */
+  const waiting = unanswered && bound && binding.route !== 'resume';
+  const orphaned = unanswered && !waiting;
+  /** 那邊沒有 hc:只能看,不能從這裡送(SPEC §4.2.3 oneway)。 */
+  const oneway = bound && binding.route === 'oneway';
   useEffect(() => {
     if (!watching) return;
     let stopped = false;
     const timer = setInterval(() => {
       if (stopped) return;
+      if (!job && document.visibilityState !== 'visible') return; // 背景分頁不問(跑著的那輪例外)
       void (async () => {
         try {
-          const [{ content }, { job: j }] = await Promise.all([
+          const [{ content, binding: bd }, { job: j }] = await Promise.all([
             api.thread(repo, active),
             api.chatJob(repo, active).catch(() => ({ job: null as ChatJob | null })),
           ]);
           if (stopped) return;
           const parsed = parseThread(content);
-          setTurns(parsed);
+          setBinding((prev) =>
+            prev?.route === bd?.route && prev?.terminal === bd?.terminal ? prev : (bd ?? null),
+          );
+          const changed = content !== contentRef.current;
+          if (changed) {
+            contentRef.current = content;
+            setTurns(parsed);
+            setQueued(false);
+            if (bound && document.visibilityState === 'visible') api.markSeen(repo, active);
+          }
           setJob(j);
           const done = parsed.length > 0 && parsed[parsed.length - 1].role === 'assistant';
           // job 沒了 → watching 停;沒落 Assistant turn 的由 orphaned 標「已中斷」
-          if (!j && done) {
+          if (job && !j && done) {
             loadThreads(); // 後端可能也在這輪之後自動命名了
             if (document.visibilityState === 'visible') api.markSeen(repo, active);
           }
@@ -359,12 +392,13 @@ export default function Chat({ repo, isActive, layout = 'panel', linkPath }: Pro
           /* 下一拍再試 */
         }
       })();
-    }, POLL_MS);
+    }, bound ? BOUND_POLL_MS : POLL_MS);
     return () => {
       stopped = true;
       clearInterval(timer);
     };
-  }, [watching, repo, active, loadThreads]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [watching, bound, job !== null, repo, active, loadThreads]);
 
   // 分頁切回來時正開著這條 → 算看過(回覆可能是在分頁背景時寫完的)
   useEffect(() => {
@@ -431,10 +465,32 @@ export default function Chat({ repo, isActive, layout = 'panel', linkPath }: Pro
     setRenameOpen(false);
   };
 
+  /** 重讀檔案內容上畫面(使用者已切走就不動)。 */
+  const reloadTurns = async (thread: string) => {
+    try {
+      const r = await api.thread(repo, thread);
+      if (activeThreadRef.current !== thread) return;
+      contentRef.current = r.content;
+      setTurns(parseThread(r.content));
+      setBinding(r.binding ?? null);
+    } catch {
+      if (activeThreadRef.current === thread) setTurns([]); // 還沒落檔
+    }
+  };
+
+  /** 沒送出去:訊息放回草稿(還停在這條 → 也放回輸入框)。 */
+  const undoSend = async (thread: string, prompt: string, restore: boolean) => {
+    if (restore) {
+      saveDraft(draftKey(repo, thread), prompt);
+      if (activeThreadRef.current === thread) setInput(prompt);
+    }
+    await reloadTurns(thread);
+  };
+
   /** resend 有給 → 重送那則(不動輸入框裡的草稿)。 */
   const send = async (resend?: string) => {
     const prompt = (resend ?? input).trim();
-    if (!prompt || streaming) return;
+    if (!prompt || streaming || oneway) return;
     const thread = active; // 這一輪綁定的 thread:送出後使用者可能切到別的對話
     const firstTurn = turns.length === 0; // 首輪 → 回覆後請 agent 依主題命名
     const link = activeLink ?? (layout === 'panel' ? (linkPath ?? null) : null);
@@ -449,7 +505,7 @@ export default function Chat({ repo, isActive, layout = 'panel', linkPath }: Pro
     // 上一輪沒回覆就斷了(orphaned)→ 後端會先補一則「後端重啟,已中斷」,畫面同步。
     setTurns((t) => [
       ...t,
-      ...(t[t.length - 1]?.role === 'human' ? [{ role: 'assistant' as const, text: ORPHAN_NOTE, at }] : []),
+      ...(t[t.length - 1]?.role === 'human' && !bound ? [{ role: 'assistant' as const, text: ORPHAN_NOTE, at }] : []),
       { role: 'human', text: prompt, at },
       { role: 'assistant', text: '', at },
     ]);
@@ -468,7 +524,20 @@ export default function Chat({ repo, isActive, layout = 'panel', linkPath }: Pro
           effort: effort || undefined,
         }),
       });
-      if (!r.ok || !r.body) throw new Error(`HTTP ${r.status}`);
+      if (!r.ok || !r.body) {
+        const b = (await r.json().catch(() => ({}))) as { error?: string };
+        // 沒送出去(拒送 / 正忙)→ 那則放回輸入框,畫面退回檔案裡真正有的內容
+        if (r.status === 409) await undoSend(thread, prompt, resend === undefined);
+        throw new Error(b.error ?? `HTTP ${r.status}`);
+      }
+      // 送進終端機了(SPEC §4.2.3):不是 SSE,回覆由那邊寫進檔,靠輪詢出現。
+      if ((r.headers.get('content-type') ?? '').includes('application/json')) {
+        const d = (await r.json()) as { queued?: boolean };
+        await reloadTurns(thread);
+        if (activeThreadRef.current === thread) setQueued(!!d.queued);
+        loadThreads();
+        return;
+      }
       await readSse(r.body, (event, data) => {
         if (event === 'delta') {
           // 只在這輪的 thread 仍是 active 時寫畫面 —— 否則會把這條的回覆逐字接到
@@ -502,7 +571,8 @@ export default function Chat({ repo, isActive, layout = 'panel', linkPath }: Pro
       // 回覆寫完時人正看著這條 → 算看過(先記再改名,改名時 seen 跟著搬)
       if (activeThreadRef.current === thread && document.visibilityState === 'visible') api.markSeen(repo, thread);
       // 首輪結束且還是自動名(`thread-<ts>` / 綁檔的 `chat-…`)→ 讓 agent 依主題改名
-      if (firstTurn && (/^thread-\d+$/.test(thread) || thread.startsWith('chat-'))) {
+      if (bound) await reloadTurns(thread);
+      if (firstTurn && !bound && (/^thread-\d+$/.test(thread) || thread.startsWith('chat-'))) {
         try {
           const { name, title, link: lk } = await api.renameThread(repo, thread);
           // 使用者已切去別的對話 → 只更新列表,不把他拉回來
@@ -560,6 +630,7 @@ export default function Chat({ repo, isActive, layout = 'panel', linkPath }: Pro
     setActiveLink(linked);
     setTurns([]);
     setJob(null);
+    setBinding(null);
     setHighlight(null);
     setInput('');
   };
@@ -796,6 +867,26 @@ export default function Chat({ repo, isActive, layout = 'panel', linkPath }: Pro
               <FileTextOutlined /> {shortPath(activeLink, 48)}
             </span>
           )}
+          {binding && (
+            <Typography.Text
+              type="secondary"
+              style={{ fontSize: 12, display: 'block' }}
+              title={
+                binding.route === 'terminal'
+                  ? '這條對話跟那個終端機是同一個 session:這裡送的會打進那邊,那邊講的會出現在這裡'
+                  : binding.route === 'oneway'
+                    ? '那台沒有 hc,只能單向:終端機講的會出現在這裡,這裡送不過去'
+                    : '那個 session 已經關了;從這裡送出會用同一個 session 的記憶接著回答'
+              }
+              data-loc="chat:bind"
+            >
+              {binding.route === 'terminal'
+                ? `⇄ 終端機 ${binding.terminal}`
+                : binding.route === 'oneway'
+                  ? '終端機 → 這裡(單向)'
+                  : 'session 已離線(送出會接續)'}
+            </Typography.Text>
+          )}
         </div>
         <Button
           size="small"
@@ -810,7 +901,6 @@ export default function Chat({ repo, isActive, layout = 'panel', linkPath }: Pro
       </div>
 
       <div style={{ flex: 1, minHeight: 0, overflow: 'auto', padding: 12 }} data-loc="chat:messages">
-        {err && <Alert type="error" message={err} closable onClose={() => setErr(null)} style={{ marginBottom: 8 }} />}
         {job && !streaming && (
           <Alert
             type="info"
@@ -839,7 +929,11 @@ export default function Chat({ repo, isActive, layout = 'panel', linkPath }: Pro
           <Alert
             type="warning"
             showIcon
-            message="這輪沒有回覆 —— 後端在回覆前重啟,這輪已中斷"
+            message={
+              bound
+                ? '這則沒有回覆 —— 終端機那個 session 在回覆前就關了(重送會接續同一個 session)'
+                : '這輪沒有回覆 —— 後端在回覆前重啟,這輪已中斷'
+            }
             action={
               <>
                 <Button size="small" icon={<ReloadOutlined />} onClick={() => void openThread(active)} data-loc="chat:orphan:reload">
@@ -893,6 +987,31 @@ export default function Chat({ repo, isActive, layout = 'panel', linkPath }: Pro
       </div>
 
       <div style={{ borderTop: '1px solid var(--line)', padding: 12 }}>
+        {/* 放輸入框上方:訊息區自動捲到底,放最上面會看不到(拒送的原因一定要看得到)。 */}
+        {err && <Alert type="error" message={err} closable onClose={() => setErr(null)} data-loc="chat:err" style={{ marginBottom: 8 }} />}
+        {oneway && (
+          <Alert
+            type="info"
+            showIcon
+            message="這條對話只能單向:終端機講的會出現在這裡。那台沒有 hc(herdr-core),這裡送不過去 —— 請到終端機說話;終端機關掉後可以從這裡接續同一個 session。"
+            style={{ marginBottom: 8 }}
+            data-loc="chat:bind:oneway"
+          />
+        )}
+        {waiting && (
+          <Alert
+            type="info"
+            showIcon
+            icon={<Spin size="small" />}
+            message={
+              queued
+                ? `已送進終端機 ${binding.terminal ?? ''};它正在忙,這則排在這一輪後面`
+                : '等終端機那邊回覆(那一輪做完就會出現;停在權限對話框時要去終端機回答)'
+            }
+            style={{ marginBottom: 8 }}
+            data-loc="chat:bind:waiting"
+          />
+        )}
         <div style={{ display: 'flex', gap: 8, alignItems: 'flex-end' }}>
           <div style={{ flex: 1, minWidth: 0 }}>
             <MentionTextArea
@@ -900,8 +1019,12 @@ export default function Chat({ repo, isActive, layout = 'panel', linkPath }: Pro
               value={input}
               onChange={onInput}
               onSubmit={() => void send()}
-              placeholder={`對 ${repo} 的 agent 說…（@ tag agent、. 叫檔案,⌘/Ctrl+Enter 送出,Enter 換行)`}
-              disabled={streaming}
+              placeholder={
+                oneway
+                  ? '單向:請到終端機說話'
+                  : `對 ${repo} 的 agent 說…（@ tag agent、. 叫檔案,⌘/Ctrl+Enter 送出,Enter 換行)`
+              }
+              disabled={streaming || oneway}
             />
           </div>
           <Popover trigger="click" open={cfgOpen} onOpenChange={setCfgOpen} content={cfg} placement="topRight">
@@ -926,7 +1049,7 @@ export default function Chat({ repo, isActive, layout = 'panel', linkPath }: Pro
               </Button>
             </Tooltip>
           ) : (
-            <Button type="primary" icon={<SendOutlined />} onClick={() => void send()} data-loc="chat:composer:send">
+            <Button type="primary" icon={<SendOutlined />} disabled={oneway} onClick={() => void send()} data-loc="chat:composer:send">
               送出
             </Button>
           )}
@@ -1033,15 +1156,18 @@ function parseLink(md: string): string | null {
   return m ? m[1].trim() : null;
 }
 
-/** 把 doc/chat/<thread>.md 解析回 turns。格式:## 🧑 Human · <ISO> / ## 🤖 Assistant · <ISO> */
+/**
+ * 把 doc/chat/<thread>.md 解析回 turns。格式:## 🧑 Human · <ISO> / ## 🤖 Assistant · <ISO>
+ * (也認 claude-workbench chat plugin 0.1.0 的舊標頭 You / Claude,SPEC §9.3)
+ */
 function parseThread(md: string): Turn[] {
   const turns: Turn[] = [];
-  const parts = md.split(/\n## (?=🧑 Human|🤖 Assistant)/);
+  const parts = md.split(/\n## (?=🧑 (?:Human|You)|🤖 (?:Assistant|Claude))/);
   for (const part of parts) {
     const trimmed = part.replace(/^## /, '');
-    const role = trimmed.startsWith('🧑 Human')
+    const role = /^🧑 (Human|You)/u.test(trimmed)
       ? ('human' as const)
-      : trimmed.startsWith('🤖 Assistant')
+      : /^🤖 (Assistant|Claude)/u.test(trimmed)
         ? ('assistant' as const)
         : null;
     if (!role) continue;

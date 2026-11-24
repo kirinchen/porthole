@@ -33,6 +33,10 @@ export interface RunOpts {
   model?: string;
   /** `--effort`。值須在 EFFORTS 內。 */
   effort?: string;
+  /** `--resume <session id>`:接著某個既有 session 講(SPEC §4.2.3)。呼叫端負責驗格式。 */
+  resume?: string;
+  /** 多帶給子程序的環境變數(例:`PORTHOLE_RELAY=1` 告訴 discuss 的 hook 這輪不要再記一次)。 */
+  env?: Record<string, string>;
 }
 
 /**
@@ -48,11 +52,12 @@ export function runClaude(prompt: string, cwd: string, opts: RunOpts = {}): Clau
   if (opts.yolo) args.push('--dangerously-skip-permissions');
   if (opts.model) args.push('--model', opts.model);
   if (opts.effort) args.push('--effort', opts.effort);
+  if (opts.resume) args.push('--resume', opts.resume);
   args.push(prompt);
 
   const child = spawn('claude', args, {
     cwd,
-    env: process.env,
+    env: opts.env ? { ...process.env, ...opts.env } : process.env,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 

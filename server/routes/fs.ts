@@ -3,7 +3,9 @@
  * GET /api/repos                     列 basePath 下的 repo
  * GET /api/:repo/tree?path=<rel>     列某目錄的子項(lazy,一層)
  * GET /api/:repo/file?path=<rel>     讀檔(回傳內容 + 是否 markdown)
- * PUT /api/:repo/file                寫檔(body {path, content};可覆寫既存或新增)
+ * GET /api/:repo/file/rev?path=<rel> 只問版本戳(編輯器輪詢「檔被別人改了嗎」)
+ * PUT /api/:repo/file                寫檔(body {path, content, base?, force?};可覆寫既存或新增;
+ *                                    帶 base 而磁碟上的版本不同 → 409,不蓋掉別人的改動)
  * 全部經 path-guard;逃逸 → 403。寫入面鎖在 active repo root 內(SPEC §2)。
  */
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
@@ -12,6 +14,7 @@ import { createReadStream } from 'node:fs';
 import path from 'node:path';
 import { guard } from '../lib/path-guard.ts';
 import { sandboxCsp } from '../lib/sandbox.ts';
+import { fileRev, writeConflict } from '../lib/file-rev.ts';
 
 const MAX_FILE = 2 * 1024 * 1024; // 2MB 上限,避免讀爆
 
@@ -258,7 +261,22 @@ export default async function fsRoutes(app: FastifyInstance) {
       const content = buf.toString('utf8');
       const ext = path.extname(target).toLowerCase();
       const markdown = ext === '.md' || ext === '.markdown';
-      return { content, markdown, ext };
+      return { content, markdown, ext, rev: fileRev(buf) };
+    },
+  );
+
+  // 只問版本戳:編輯器 / 預覽每幾秒問一次「這個檔被別人(agent)改了嗎」。檔不在 → rev: null。
+  app.get<{ Params: { repo: string }; Querystring: { path?: string } }>(
+    '/api/:repo/file/rev',
+    async (req) => {
+      const target = guard.resolveInRepo(req.params.repo, req.query.path ?? '');
+      try {
+        const st = await fs.stat(target);
+        if (st.isDirectory() || st.size > MAX_FILE) return { rev: null };
+        return { rev: fileRev(await fs.readFile(target)) };
+      } catch {
+        return { rev: null };
+      }
     },
   );
 
@@ -324,7 +342,7 @@ export default async function fsRoutes(app: FastifyInstance) {
   // encoding=base64 → 寫二進位(上傳檔用);否則當 utf8 文字。
   app.put<{
     Params: { repo: string };
-    Body: { path?: string; content?: string; encoding?: 'utf8' | 'base64' };
+    Body: { path?: string; content?: string; encoding?: 'utf8' | 'base64'; base?: string; force?: boolean };
   }>(
     '/api/:repo/file',
     { bodyLimit: 8 * 1024 * 1024 }, // base64 膨脹 ~33% → 放寬,實際大小以解碼後 MAX_FILE 為準
@@ -338,15 +356,27 @@ export default async function fsRoutes(app: FastifyInstance) {
         return reply.code(413).send({ error: 'content too large' });
       }
       const target = guard.resolveInRepo(req.params.repo, rel);
+      let current: string | null = null;
       try {
         const st = await fs.stat(target);
         if (st.isDirectory()) return reply.code(400).send({ error: 'is a directory' });
+        current = fileRev(await fs.readFile(target));
       } catch {
         /* 不存在 → 新檔,允許 */
       }
+      // 存檔衝突(SPEC §4.1):呼叫端帶著「我上次讀到的版本」來,磁碟上的已經不是那一版
+      // (agent 在你編輯期間改了檔)→ 409,不默默蓋掉。force 是使用者看過提示後明確選的。
+      const base = typeof req.body?.base === 'string' ? req.body.base : undefined;
+      if (!req.body?.force && writeConflict(base, current)) {
+        return reply.code(409).send({
+          error: current === null ? 'file was deleted' : base === '' ? 'file already exists' : 'file changed on disk',
+          code: 'conflict',
+          rev: current,
+        });
+      }
       await fs.mkdir(path.dirname(target), { recursive: true });
       await fs.writeFile(target, buf);
-      return { ok: true };
+      return { ok: true, rev: fileRev(buf) };
     },
   );
 

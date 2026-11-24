@@ -19,7 +19,8 @@ const RESTART_MARK = '⚠️ 後端重啟';
 /** 對話檔 → turn 列表(Human → user)。沒有 turn 的檔(例如寫進 doc/chat 的筆記)回 []。 */
 export function parseTurns(md: string): SummaryTurn[] {
   const out: SummaryTurn[] = [];
-  const re = /^## (🧑 Human|🤖 Assistant)[^\n]*$/gm;
+  // `You` / `Claude` = claude-workbench chat plugin 0.1.0 的舊標頭(SPEC §9.3)
+  const re = /^## (🧑 (?:Human|You)|🤖 (?:Assistant|Claude))[^\n]*$/gm;
   const heads = [...md.matchAll(re)];
   heads.forEach((m, i) => {
     const start = (m.index ?? 0) + m[0].length;

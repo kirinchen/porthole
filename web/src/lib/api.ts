@@ -41,6 +41,23 @@ export interface ChatJob {
   effort: string | null;
 }
 
+/** 存檔被後端 409 擋下:磁碟上的版本不是你讀到的那一版(SPEC §4.1 存檔衝突)。 */
+export class SaveConflictError extends Error {
+  /** 磁碟上現在的版本;檔被刪了 → null。 */
+  readonly rev: string | null;
+  constructor(msg: string, rev: string | null) {
+    super(msg);
+    this.name = 'SaveConflictError';
+    this.rev = rev;
+  }
+}
+
+/** 對話綁的終端機 session(SPEC §4.2.3);route = 現在送出會走哪條路。 */
+export interface ChatBinding {
+  terminal: string | null;
+  route: 'terminal' | 'oneway' | 'resume';
+}
+
 async function jget<T>(url: string): Promise<T> {
   const r = await fetch(url);
   if (!r.ok) {
@@ -59,9 +76,13 @@ export const api = {
     ),
 
   file: (repo: string, path: string) =>
-    jget<{ content: string; markdown: boolean; ext: string }>(
+    jget<{ content: string; markdown: boolean; ext: string; rev: string }>(
       `/api/${repo}/file?path=${encodeURIComponent(path)}`,
     ),
+
+  /** 只問版本戳(輪詢「檔被別人改了嗎」);檔不在 → null。 */
+  fileRev: (repo: string, path: string) =>
+    jget<{ rev: string | null }>(`/api/${repo}/file/rev?path=${encodeURIComponent(path)}`),
 
   /** 跨檔內容搜尋(find in files);path-guard 在後端把關。 */
   search: (
@@ -94,16 +115,20 @@ export const api = {
     path: string,
     content: string,
     encoding: 'utf8' | 'base64' = 'utf8',
-  ) => {
+    /** base = 上次讀到的 rev(新檔給 '');不給 = 不檢查衝突。force = 使用者選了強制覆蓋。 */
+    opts: { base?: string; force?: boolean } = {},
+  ): Promise<{ rev: string }> => {
     const r = await fetch(`/api/${repo}/file`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ path, content, encoding }),
+      body: JSON.stringify({ path, content, encoding, ...opts }),
     });
     if (!r.ok) {
-      const b = (await r.json().catch(() => ({}))) as { error?: string };
+      const b = (await r.json().catch(() => ({}))) as { error?: string; code?: string; rev?: string | null };
+      if (r.status === 409 && b.code === 'conflict') throw new SaveConflictError(b.error ?? 'conflict', b.rev ?? null);
       throw new Error(b.error ?? `HTTP ${r.status}`);
     }
+    return (await r.json()) as { rev: string };
   },
 
   makeDir: async (repo: string, path: string) => {
@@ -141,7 +166,9 @@ export const api = {
   threads: (repo: string) => jget<{ threads: ThreadMeta[] }>(`/api/${repo}/chat/threads`),
 
   thread: (repo: string, name: string) =>
-    jget<{ content: string }>(`/api/${repo}/chat/threads/${encodeURIComponent(name)}`),
+    jget<{ content: string; binding?: ChatBinding | null }>(
+      `/api/${repo}/chat/threads/${encodeURIComponent(name)}`,
+    ),
 
   /** to 有給 → 手動改名;否則 claude 依主題自動命名(中文標題 + 英文 slug)。
    *  回傳實際採用的檔名(可能加 -2 防衝突)與顯示標題;純中文輸入只改標題、檔名不動。

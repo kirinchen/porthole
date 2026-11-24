@@ -27,6 +27,7 @@
 | 視覺主題 | 深色,**色票與 Tide 看板統一** | 單一來源 `web/src/theme.ts`,見 §3.1 |
 | 後端 | 單一 node server,**Fastify** | 同時 serve 前端 build + REST/SSE + WebSocket + path 映射 |
 | Chat 串流 | spawn `claude -p` → SSE | LLM as Unix tool:stdin→stdout 子程序,不整合 SDK |
+| 綁 session 的對話 | `hc send`(herdr-core)/ `claude -p --resume` | 只有被終端機那邊登記過的對話才走,見 §4.2.3 |
 | 元素定位 | 移植 `DevPick.tsx`(Ctrl+F12) | 見 `doc/Wiki/guides/dev-pick-locator.md` |
 
 Node 走 nvm 管理。前端 strict TS,`no-explicit-any` 比照 InRay 從嚴。
@@ -45,6 +46,13 @@ Node 走 nvm 管理。前端 strict TS,`no-explicit-any` 比照 InRay 從嚴。
     - Chat:只能寫 `<repo>/doc/chat/`。
     - Explore 編輯:可寫 active repo 內**任一路徑**(覆寫既存或新增),仍受 path-guard 鎖在 repo root 內、逃不出 base。`PUT /api/:repo/file`。(注意:repo 內含 `.git/`、`.claude/` 等 dotfile 也在可寫範圍 → 寫 git hook 可間接執行;這在「單機自用 + 信任網路」前提下接受。)
 - **攻擊面(2026-10-25 大改版後)**:CLI / Session tab 連同 PTY、tmux、WebSocket 一併退場(原 §4.3 §4.4 已刪),porthole 的動作面只剩 **fs 讀寫** 與 **`claude -p` 子程序**,兩者的路徑與 CWD 都在 path-guard 內 → **不再有「以服務執行身分的完整 RCE」**。WS 路由歸零,故 CSWSH 防線(WebSocket 不受同源政策約束、綁 loopback 也擋不住)連同 `server/lib/ws-origin.ts` 一併移除 —— 沒有 WS 就沒有那個載體。
+- **2026-11-24 開回一條窄路:`hc send`(§4.2.3)**。綁了終端機 session 的對話,送出時 porthole 會用 `hc send` 把那則訊息打進**那一個**終端機。這不是把 PTY 開回來,邊界如下(全部靠 code):
+  - **目標不由瀏覽器決定**:送到哪個終端機只看綁定表(`~/.local/state/porthole/bindings/`,不在 basePath 內 → 任何 porthole API 都寫不到新目標;porthole 自己只在改名 / 刪對話時搬、刪既有的那一筆)。綁定表只能由終端機那邊本機的 `/discuss` 寫。**不放進 thread 檔**:thread 檔從 Explore 就改得到,放那裡等於任何能開 porthole 的人都能把訊息導到任何終端機。
+  - **只做一個動作**:`hc get`(讀狀態)與 `hc send <t> <文字>`(貼上 + Enter)。沒有 `hc run` / `keys` / `read` / `kill`,不帶 `--force`。argv 直接 spawn,不經 shell。
+  - **送之前驗身**:那個終端機要還活著、跑的是 Claude Code(`status.app = claude-code`)、pid 與登記時相同(終端機的程式或前景程式;沒登記到 pid 才退回比 cwd)。任一不符就不送 —— 否則 claude 退出後留下的 shell 會把訊息當指令執行。
+  - **停在權限對話框(`blocked`)→ 拒送**並把原因顯示在畫面上;porthole 不替人按掉對話框。
+  - 綁定的 cwd 必須落在該 repo 內(path-guard),session id / 終端機位址過格式白名單。
+  - 能送的內容與本來就有的 `/api/:repo/chat`(YOLO 的 `claude -p`)同一級:都是「對 repo 裡的 agent 說一句話」。差別是終端機那個 agent **不是** YOLO,要權限時會停下來等人。
 - **仍要誠實聲明的一條**:`claude -p` 帶 `--dangerously-skip-permissions`(否則 agent 多數動作被權限提示卡住),所以 chat agent 在 CWD 下能讀寫檔、執行指令。擋它的是 path-guard 給的 CWD 與寫入面,**不是 prompt**;porthole 無認證(§8),對外的前提仍是「只在 tailnet 內、無未授權者可達」。
 - **repo 裡的 HTML / SVG 不得與 porthole 同源執行**(同網域上有 YOLO 的 `/api/:repo/chat` 與寫檔 API;`server/lib/sandbox.ts`):
   - 回 HTML 時帶 `Content-Security-Policy: sandbox allow-scripts allow-modals allow-pointer-lock`(**不給 `allow-same-origin`**),SVG / XML 帶純 `sandbox`;所有 raw 回應帶 `X-Content-Type-Options: nosniff`。iframe 內或直接開網址都是 opaque origin。
@@ -136,6 +144,10 @@ Node 走 nvm 管理。前端 strict TS,`no-explicit-any` 比照 InRay 從嚴。
 - **新增**:檔案樹「新檔」鈕 → 輸入相對路徑(中間目錄自動建立)→ 編輯後儲存。輸入框打 `.` 出副檔名 smart hint(VSCode 式,md / excalidraw 等);新建 `.excalidraw` 直接開白板編輯器(非文字),首存後補進樹。
 - **樹節點動作**(hover 圖示,檔案 / 資料夾皆有):改名(同層)、**移動到資料夾**(TreeSelect lazy 只列資料夾 → 換目錄,沿用 `POST /api/:repo/rename {from,to}`,雙路徑 path-guard、目標已存在回 409;移動資料夾時擋自身/子孫不可為目標)、刪除(資料夾連內容)。開啟檔或其祖先夾被改名 / 移動 → 同步更新 `sel`/網址 / 樹反白並展開新位置。
 - 寫入受 path-guard 鎖在 active repo root 內(見 §2 寫入面)。
+- **存檔衝突(2026-11-24)**:agent 會改你正開著的檔,所以存檔不能整份蓋過去。
+  - `GET /api/:repo/file` 多回 `rev`(內容 sha256 前 16 碼;用內容不用 mtime —— 同樣內容重寫一次不算改過)。`GET /api/:repo/file/rev?path=` 只回 `{rev}`(檔不在 → `null`)。
+  - `PUT /api/:repo/file` 可帶 `base`(上次讀到的 `rev`;以為是新檔就帶空字串)。磁碟上的版本不是那一版 → **409** `{code:"conflict", rev}`,不寫。`force:true` 才硬寫(使用者看過提示後明確選的)。成功回新的 `rev`。不帶 `base` = 不檢查(上傳 / 貼圖)。
+  - 前端:開著的文字檔每 3 秒問一次 `rev`(分頁在背景不問)。**預覽中**變了 → 自動載入新內容,提示一行;**編輯中**變了 → 出現「這個檔已在別處變更」(`explore:ext-changed`),給「載入新內容(放棄我的修改)」與「先不管」。不管它直接存 → 被 409 擋下,提示改成可選「強制覆蓋」。
 - **mermaid**:
   - **預覽**:純渲染 ```mermaid 圖(securityLevel=strict),行內不帶編輯控制。**點圖 → 全螢幕**(`data-loc=mermaid:expand` → `mermaid:full`,portal 覆蓋整個視窗,圖撐滿),全螢幕右上 tab 切 **預覽 / 編輯 / GUI**,× 或 Esc(預覽時)關閉;編輯 / GUI 套用 → 換掉那段 ```mermaid 直接存檔,存完留在全螢幕。Chat 裡只能全螢幕看、不能改。Markdown 的 `code` 必須是模組層穩定元件(`MdCode`,callback 走 context),否則每次重繪都 remount、全螢幕狀態會掉。
   - **編輯(CM6)**:每個 ```mermaid block 換成互動 box,右上 tab 切 **預覽 / 編輯 / GUI**;
@@ -261,6 +273,44 @@ Node 走 nvm 管理。前端 strict TS,`no-explicit-any` 比照 InRay 從嚴。
 - **沒綁檔的對話**(對話模式按「新對話」開的)行為與舊版完全相同:`thread-<ts>` → 首輪自動命名成純 slug,
   不寫 link 註記。
 
+#### 4.2.3 綁 session 的對話(2026-11-24,Tide #295)
+
+**問題**:porthole 每送一則就開一支全新的 `claude -p`,跟你終端機裡那個 agent 是兩個不同的人 ——
+一邊改了圖另一邊不知道。**做法**:讓一條對話可以綁到一個終端機 session,兩邊看到同一條對話、由同一個 agent 回答。
+
+```
+終端機 /discuss [檔案]         → 建 / 找綁檔 thread,寫一筆綁定(thread ⇄ session ⇄ hc 終端機)
+終端機講話 → Stop hook         → append 到 doc/chat/<thread>.md → porthole 輪詢顯示
+porthole 送出 → 看綁定:
+    session 還開著、有 hc 終端機 → hc send 進那個終端機(同一個 session 回答)
+    session 還開著、沒有 hc      → 拒送(單向:只有終端機 → porthole)
+    session 已結束              → claude -p --resume <session_id>(同一份記憶接著答)
+    沒有綁定                    → 照舊開新的 claude -p(§4.2)
+```
+
+- **綁定表**:`${XDG_STATE_HOME:-~/.local/state}/porthole/bindings/<session_id>.json`,一個 session 一檔:
+  `{v:1, session_id, repo, thread, link, cwd, terminal, pid, created_at, ended_at, …}`(其餘欄位是 hook 自己用的,porthole 不看、改名時原樣保留)。
+  - 寫的人:終端機那邊的 `/discuss`(claude-workbench 的 `discuss` plugin)與它的 hook(`cursor` = 已記到 transcript 第幾行、`root` = repo 絕對路徑;`SessionEnd` 寫 `ended_at`;`SessionStart` resume 回來時清掉 `ended_at` 並更新 `terminal` / `pid`)。
+  - porthole **只讀**;例外只有兩個:對話改名時把那筆的 `thread` 跟著改、刪對話時刪掉那筆。沒有任何 API 能新增綁定或改目標(理由見 §2)。
+  - 同一條對話有多筆(例如 `/clear` 後又綁一次)→ 取還沒結束的;都結束了取最新的。
+- **只有一個 agent 回話**:session 還開著時 porthole **不另開** `claude -p`(否則兩個 agent 同時改同一個檔)。「還開著」= 沒有 `ended_at` 且 `pid` 那支程序還在(Linux 另看 `/proc/<pid>/cmdline` 含 `claude`,防 pid 被別的程式撿走)。
+- **送進終端機**(`hc send`,邊界見 §2):
+  - 送出的文字前面加 `[porthole] `,終端機那邊的 hook 看到這個開頭就不再記一次(Human turn 由 porthole 在送成功後自己寫)—— 這就是去重。
+  - 回 JSON `{routed:"terminal", terminal, queued}`(不是 SSE:回覆是終端機那邊的 hook 寫進檔的,畫面靠輪詢)。那個 agent 正在忙 → `queued:true`,訊息排在它這一輪後面。
+  - `hc send` 會等別人在那個終端機打到一半的草稿(最多 60 秒),所以這個請求可能要等。
+  - `⚙` 的 model / effort 不適用(那個 session 自己的設定)。
+  - 不能送 → **409** `{code, error}`,**不寫 Human turn**;前端把那則放回輸入框並顯示原因:`blocked`(停在權限對話框,去終端機回答)、`oneway`(那邊沒有 hc)、`mismatch`(那個終端機現在跑的不是這個 session)、`gone`(終端機不見了但 session 的程序還在)、`no-hc`(porthole 這邊找不到 `hc`)。
+- **session 已結束 → `claude -p --resume <session_id>`**:CWD = 綁定的 `cwd`(須在 repo 內)。照舊走 SSE、進 job registry、porthole 自己寫 Human / Assistant turn;**不再把整條 thread 當上文餵進去**(那個 session 自己記得)。子程序帶環境變數 `PORTHOLE_RELAY=1`,hook 看到就只推進 `cursor`、不寫檔(否則這輪會被記兩次)。接不上(session 檔不在了)→ Assistant turn 寫明原因。
+- **`GET /api/:repo/chat/threads/:thread` 多回 `binding`**:`{terminal, route}` 或 `null`,`route` = `terminal` / `oneway` / `resume`(這裡只看綁定表 + pid,不問 hc;真正的檢查在送出時)。
+- **前端**:
+  - 綁定的對話**一直輪詢**(每 3 秒重讀對話檔;分頁在背景不問)—— 終端機那邊講的話不用重整就出現。
+  - topbar 標出狀態(`chat:bind`):「⇄ 終端機 t7」/「終端機 → 這裡(單向)」/「session 已離線」。
+  - `oneway`:輸入框停用並講明「那台沒有 hc,只能單向;到終端機說話,或終端機關掉後再從這裡接續」。
+  - 檔尾停在 Human 時顯示「等終端機那邊回覆」(`chat:bind:waiting`),不是「後端重啟,已中斷」。
+  - 綁定的對話不做首輪自動命名(名字由 `/discuss` 用 `for-file` 要:那個檔的預設對話;已被另一個還開著的 session 綁走就要一個新的)。
+- **讓 `/discuss` 找得到 porthole**:啟動後寫 `${XDG_STATE_HOME:-~/.local/state}/porthole/server.json`(`{url, base, pid, started_at}`)。整個 state 目錄可用 `PORTHOLE_STATE_DIR` 換掉(兩邊都認)。公開的 plugin 因此不必寫死位址;環境變數 `PORTHOLE_URL` 優先。
+- **收件匣**(§4.2.2):綁定且 session 還開著的對話,檔尾停在 Human → `running`(不是 `error`)。
+
 ---
 
 
@@ -288,7 +338,7 @@ porthole/
 ├── doc/
 │   ├── SPEC.md            # 本檔(SSoT)
 │   └── Wiki/guides/       # dev-pick-locator.md + bda-rea-agent-split.md(BDA 必讀)
-├── server/                # Fastify:routes(fs / chat / d2)+ lib(claude-p / chat-title / path-guard)
+├── server/                # Fastify:routes(fs / chat / d2)+ lib(claude-p / chat-title / chat-bind / hc / path-guard)
 └── web/                   # Vite React:tabs(Explore / Chat)+ theme.ts + DevPick.tsx
 ```
 
@@ -304,6 +354,9 @@ porthole/
    「新對話」開出來的不綁檔。
 6. 視覺:色票全部出自 `theme.ts` 的 `PALETTE`,畫面上沒有殘留的亮色硬編碼(`#fff` / `#f0f0f0` / `#001529`)。
 7. DevPick:Ctrl+F12 可 pick 並複製定位器(含 http fallback)。
+8. 存檔衝突:編輯器開著時檔被外部改動 → 出現提示;直接存 → 409,不蓋掉對方。
+9. 綁 session 的對話(§4.2.3):終端機講的話不用重整就出現;porthole 送出進同一個 session;終端機停在
+   權限對話框時拒送;session 結束後從 porthole 送出能接著同一份記憶回答;同一輪不會被記兩次。
 
 ## 8. 非目標(MVP 不做)
 
@@ -346,7 +399,9 @@ porthole 從此沒有 RCE 面,也不用再守 CSWSH。
 
   …
   ```
-  human / assistant 輪流 append。舊檔無 H1 / 無 link 亦合法(列表回 `title: null` / `link: null`)。
+  human / assistant 輪流 append。**標頭也認 `## 🧑 You` / `## 🤖 Claude`**(claude-workbench `chat` plugin 0.1.0 寫的舊檔;
+  它的時間只有 `HH:MM`,解不成日期 → 時間照原樣顯示);新寫的一律是 `Human` / `Assistant` + ISO。
+  舊檔無 H1 / 無 link 亦合法(列表回 `title: null` / `link: null`)。
   前端 `parseThread` 以 `## 🧑/🤖` 切 turn,檔首的 H1 與 link 註記自然被略過。
 
 ---

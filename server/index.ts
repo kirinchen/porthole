@@ -12,6 +12,7 @@ import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 import { PathGuardError, guard } from './lib/path-guard.ts';
+import { stateDir } from './lib/state-dir.ts';
 import { untrustedApiRequest } from './lib/sandbox.ts';
 import fsRoutes from './routes/fs.ts';
 import chatRoutes, { shutdownJobs } from './routes/chat.ts';
@@ -83,6 +84,23 @@ for (const sig of ['SIGTERM', 'SIGINT'] as const) {
 
 try {
   await app.listen({ port: PORT, host: HOST });
+  // 讓同一台的 /discuss 找得到這個 porthole(SPEC §4.2.3);寫不進去不影響服務。
+  try {
+    const dir = stateDir();
+    fs.mkdirSync(dir, { recursive: true });
+    const host = HOST === '0.0.0.0' || HOST === '::' ? '127.0.0.1' : HOST;
+    fs.writeFileSync(
+      path.join(dir, 'server.json'),
+      JSON.stringify({
+        url: `http://${host.includes(':') ? `[${host}]` : host}:${PORT}`,
+        base: guard.base,
+        pid: process.pid,
+        started_at: new Date().toISOString(),
+      }),
+    );
+  } catch (e) {
+    app.log.warn(e);
+  }
   app.log.info(`porthole on http://${HOST}:${PORT}  basePath=${guard.base}`);
 } catch (err) {
   app.log.error(err);

@@ -1,6 +1,7 @@
 /**
  * chat route — 對話。
  *  POST   /api/:repo/chat                   body {thread, prompt, link?, model?, effort?} → SSE 串流 claude -p
+ *                                            (綁了終端機 session 的對話改走 hc send / --resume,SPEC §4.2.3)
  *  GET    /api/:repo/chat/threads           列 <repo>/doc/chat/*.md(含 title / link)
  *  GET    /api/:repo/chat/threads/:thread   讀某 thread
  *  POST   /api/:repo/chat/threads/:t/rename body {to?} → 手動改名 / 自動命名
@@ -39,6 +40,18 @@ import {
 } from '../lib/chat-link.ts';
 import { parseTurns, shortText, inboxState, type SummaryTurn } from '../lib/chat-summary.ts';
 import { seenStore } from '../lib/chat-seen.ts';
+import {
+  findBinding,
+  boundKeys,
+  moveBinding,
+  dropBinding,
+  pidAlive,
+  routeHint,
+  decide,
+  RELAY_MARK,
+  type Binding,
+} from '../lib/chat-bind.ts';
+import { hcGet, hcSend } from '../lib/hc.ts';
 
 const CHAT_DIR = 'doc/chat';
 /** 檔頭讀多少就夠拿到 title + link(列表可能幾十個檔,不為兩行把整檔讀進來)。 */
@@ -73,8 +86,15 @@ interface Job {
   /** 目前收到的輸出(關機時要落檔)。 */
   out: string;
   file: string;
+  /** 這輪是 `--resume` 接續終端機的 session(SPEC §4.2.3)→ 接不上時要把原因寫進回覆。 */
+  resume?: boolean;
+  /** stderr 尾段(接不上 session 時拿來說明原因)。 */
+  err?: string;
+  code?: number | null;
 }
 const jobs = new Map<string, Job>();
+/** 送進終端機的那一下沒有 claude -p 子程序;佔著 registry 只是擋同一條對話同時再送一則。 */
+const NO_RUN: ClaudeRun = { onChunk: () => {}, onError: () => {}, onEnd: () => {}, abort: () => {} };
 const jobKey = (repo: string, thread: string) => `${repo}\u0000${thread}`;
 
 /** 對外形狀(不把 run 這個 handle 洩出去)。 */
@@ -93,9 +113,14 @@ const RESTART_NOTE = '⚠️ 後端重啟,這輪已中斷';
 
 /** 落這輪的 Assistant turn(只寫一次)。 */
 async function finalizeJob(job: Job): Promise<string> {
-  const text = job.restarting
+  let text = job.restarting
     ? assistantText(job.out, true, RESTART_NOTE)
     : assistantText(job.out, !!job.aborted);
+  // 接續終端機的 session 卻什麼都沒回(session 檔不在了等)→ 寫明原因,不留一則空的回覆。
+  if (job.resume && !job.restarting && !job.aborted && !job.out.trim() && job.code !== 0) {
+    const why = (job.err ?? '').trim().split('\n').slice(-1)[0]?.slice(0, 300) ?? '';
+    text = `_(⚠️ 接不上終端機的那個 session${why ? `:${why}` : ''}。到終端機重新 /discuss 再綁一次。)_`;
+  }
   if (job.finalized) return text;
   job.finalized = true;
   try {
@@ -115,7 +140,7 @@ export async function shutdownJobs(): Promise<void> {
 
 /** 檔尾停在 Human turn(且沒有 job)= 上一輪死在後端重啟裡、沒落 Assistant turn → 補一則。 */
 export function repairOrphan(raw: string): string | null {
-  const heads = [...raw.matchAll(/^## (🧑 Human|🤖 Assistant)/gm)];
+  const heads = [...raw.matchAll(/^## (🧑 (?:Human|You)|🤖 (?:Assistant|Claude))/gm)];
   const last = heads[heads.length - 1];
   if (!last || !last[1].startsWith('🧑')) return null;
   return `\n## 🤖 Assistant · ${nowIso()}\n\n_(${RESTART_NOTE},沒有回覆)_\n`;
@@ -154,8 +179,8 @@ function buildContextPrompt(priorRaw: string, latest: string): string {
   if (!prior) return latest; // 新 thread:無上文
   if (prior.length > MAX_CTX) prior = prior.slice(-MAX_CTX); // 只留最近
   const transcript = prior
-    .replace(/^\s*##\s*🧑\s*Human\s*·.*$/gm, '\n[使用者]')
-    .replace(/^\s*##\s*🤖\s*Assistant\s*·.*$/gm, '\n[你先前的回覆]')
+    .replace(/^\s*##\s*🧑\s*(?:Human|You)\b.*$/gm, '\n[使用者]')
+    .replace(/^\s*##\s*🤖\s*(?:Assistant|Claude)\b.*$/gm, '\n[你先前的回覆]')
     .trim();
   return (
     '以下是我們先前的對話紀錄,請延續它、保持脈絡與記憶來回答(不要重複問已知資訊):\n\n' +
@@ -176,7 +201,8 @@ interface ThreadRow {
   hasTurns: boolean;
 }
 
-const TURN_HEAD = /^## (🧑 Human|🤖 Assistant)/m;
+// `You` / `Claude` = claude-workbench chat plugin 0.1.0 寫的舊標頭,照樣認(SPEC §9.3)。
+const TURN_HEAD = /^## (🧑 (?:Human|You)|🤖 (?:Assistant|Claude))/m;
 
 /** 讀每個 thread 的檔頭,取 title(H1)與 link 註記。讀不到 → 兩者皆 null。 */
 async function listThreads(repoRoot: string): Promise<ThreadRow[]> {
@@ -252,6 +278,19 @@ function relPath(raw: unknown): string | null {
   return rel;
 }
 
+/** 對外的綁定狀態(畫面提示用;只看綁定表 + pid,不問 hc)。session id / pid 不外洩。 */
+function bindingView(repo: string, thread: string) {
+  const b = findBinding(repo, thread);
+  if (!b) return null;
+  return { terminal: b.terminal, route: routeHint(b, pidAlive(b.pid)) };
+}
+
+/** 綁定的 cwd 必須落在該 repo 內(path-guard);逃出去 → 丟 PathGuardError(403)。 */
+function boundCwd(repo: string, b: Binding): string {
+  const root = guard.repoRoot(repo);
+  return guard.resolveInRepo(repo, path.relative(root, b.cwd) || '.');
+}
+
 export default async function chatRoutes(app: FastifyInstance) {
   // ⚙ 可選的 model / effort(白名單;前端只畫下拉,不自己編清單)。
   app.get('/api/chat/engine', async () => ({ engine: 'claude', models: MODELS, efforts: EFFORTS }));
@@ -288,13 +327,19 @@ export default async function chatRoutes(app: FastifyInstance) {
       }
     }
     seenStore.backfill(rows);
+    // 綁著終端機 session、而且 session 還開著的對話:檔尾停在 Human 是「等那邊回」,不是死了(§4.2.3)。
+    const bound = boundKeys();
+    const waiting = (key: string, turns: SummaryTurn[]) => {
+      const b = bound.get(key);
+      return !!b && turns[turns.length - 1]?.role === 'user' && routeHint(b, pidAlive(b.pid)) !== 'resume';
+    };
     const threads = rows.map((r) => {
       const seen = seenStore.get(r.key);
       return {
         id: r.key,
         title: r.title || r.name,
         url: `${origin}/${encodeURIComponent(r.repo)}?thread=${encodeURIComponent(r.name)}#chat`,
-        state: inboxState(r.turns, jobs.has(jobKey(r.repo, r.name)), r.updated, seen),
+        state: inboxState(r.turns, jobs.has(jobKey(r.repo, r.name)) || waiting(r.key, r.turns), r.updated, seen),
         updated_at: r.updated,
         seen_at: seen,
         last: r.turns.slice(-2).map((t) => ({ role: t.role, text: shortText(t.text), at: t.at })),
@@ -356,7 +401,7 @@ export default async function chatRoutes(app: FastifyInstance) {
       const target = guard.resolveInRepo(req.params.repo, rel);
       try {
         const content = await fs.readFile(target, 'utf8');
-        return { content };
+        return { content, binding: bindingView(req.params.repo, safeThread(req.params.thread)) };
       } catch {
         return reply.code(404).send({ error: 'thread not found' });
       }
@@ -375,6 +420,7 @@ export default async function chatRoutes(app: FastifyInstance) {
       } catch {
         return reply.code(404).send({ error: 'thread not found' });
       }
+      dropBinding(req.params.repo, name); // 不然終端機那邊的 hook 會把檔又寫回來
       return { ok: true };
     },
   );
@@ -443,6 +489,7 @@ export default async function chatRoutes(app: FastifyInstance) {
         if (!existsSync(target)) {
           await fs.rename(oldFile, target);
           seenStore.move(`${repo}/${oldName}`, `${repo}/${candidate}`);
+          moveBinding(repo, oldName, candidate); // 綁著終端機 session 的 → 綁定跟著搬(§4.2.3)
           return { name: candidate, title: title || readH1(content), link };
         }
         name = `${base}-${i}`;
@@ -468,9 +515,35 @@ export default async function chatRoutes(app: FastifyInstance) {
     // 綁檔對話:link = 那個檔的 repo 相對路徑(SPEC §4.2.1)。
     const link = relPath(req.body?.link);
 
-    const cwd = guard.repoRoot(repo); // CWD = repo root
+    let cwd = guard.repoRoot(repo); // CWD = repo root
     const file = guard.resolveInRepo(repo, `${CHAT_DIR}/${thread}.md`); // 寫入面:只允許 doc/chat/
     await fs.mkdir(path.dirname(file), { recursive: true });
+
+    // 綁了終端機 session 的對話(SPEC §4.2.3):session 還開著 → 送進那個終端機(同一個 agent 回);
+    // 已結束 → 下面用 --resume 接續;不能送 → 409,什麼都不寫。
+    const bind = findBinding(repo, thread);
+    let resume: string | undefined;
+    if (bind) {
+      cwd = boundCwd(repo, bind); // 逃出 repo → 403
+      const alive = pidAlive(bind.pid);
+      // session 明確結束了就不必問 hc(那台可能根本沒有 hc)
+      const hc = bind.ended_at || alive === false || !bind.terminal ? null : await hcGet(bind.terminal);
+      const d = decide(bind, alive, hc);
+      if (d.route === 'refuse') return reply.code(409).send({ error: d.error, code: d.code });
+      if (d.route === 'terminal') {
+        jobs.set(key, { state: 'running', startedAt: Date.now(), run: NO_RUN, out: '', file, finalized: true });
+        try {
+          const sent = await hcSend(d.terminal, RELAY_MARK + prompt);
+          if (!sent.ok) return reply.code(409).send({ error: sent.error, code: sent.code });
+          // 送成功才寫 Human turn(終端機那邊的 hook 看到 [porthole] 開頭不會再記一次)。
+          await fs.appendFile(file, `\n## 🧑 Human · ${nowIso()}\n\n${prompt}\n`);
+        } finally {
+          jobs.delete(key);
+        }
+        return { routed: 'terminal', terminal: d.terminal, queued: d.queued };
+      }
+      resume = bind.session_id;
+    }
 
     // 取先前對話當 context(在寫入本輪 human turn「之前」讀,故是純粹的上文)。
     let priorRaw = '';
@@ -481,7 +554,8 @@ export default async function chatRoutes(app: FastifyInstance) {
     }
 
     // 上一輪沒落 Assistant turn(後端重啟殺掉)→ 先補一則,本輪的 Human 才不會接在 Human 後面。
-    const orphan = repairOrphan(priorRaw);
+    // 綁定的對話不補:檔尾的 Human 可能是送進終端機、那邊還沒回完就關了,不是後端重啟。
+    const orphan = bind ? null : repairOrphan(priorRaw);
     if (orphan) {
       await fs.appendFile(file, orphan);
       priorRaw += orphan;
@@ -517,11 +591,19 @@ export default async function chatRoutes(app: FastifyInstance) {
     // yolo:讓 chat agent 能實際用工具(否則多數功能被權限提示卡住);CWD 受 path-guard。
     // composer 的 `@<repo>` = tag 那個兄弟 repo 的 agent → 補一段 `@x = ../x` 對照,
     // 否則 claude 不知道 @kelp 指的是 CWD 外面哪個目錄。
-    const body = buildContextPrompt(priorRaw, prompt);
     const agents = mentionedAgents(prompt, await listRepos(), repo);
-    const full = (link ? linkContext(repo, link) : '') + agentContext(agents) + body;
-    const run = runClaude(full, cwd, { yolo: true, model, effort });
-    const job: Job = { state: 'running', startedAt: Date.now(), model, effort, run, out: '', file };
+    // 接續終端機的 session:它自己記得上文與綁的檔,不再把整條 thread 餵一次。
+    // PORTHOLE_RELAY=1 → discuss 的 hook 這輪只推進 cursor、不寫檔(Human / Assistant 由這裡寫)。
+    const full = resume
+      ? agentContext(agents) + prompt
+      : (link ? linkContext(repo, link) : '') + agentContext(agents) + buildContextPrompt(priorRaw, prompt);
+    const run = runClaude(full, cwd, {
+      yolo: true,
+      model,
+      effort,
+      ...(resume ? { resume, env: { PORTHOLE_RELAY: '1' } } : {}),
+    });
+    const job: Job = { state: 'running', startedAt: Date.now(), model, effort, run, out: '', file, resume: !!resume };
     jobs.set(key, job);
 
     // **client 斷線不 kill 子程序**:關分頁 / 重整 / 切去別的 thread 都要讓這輪跑完並 append
@@ -533,11 +615,15 @@ export default async function chatRoutes(app: FastifyInstance) {
       job.out = assistant;
       send('delta', { text });
     });
-    run.onError((text) => send('stderr', { text }));
+    run.onError((text) => {
+      job.err = ((job.err ?? '') + text).slice(-2000);
+      send('stderr', { text });
+    });
 
     await new Promise<void>((resolve) => {
       run.onEnd(async (code) => {
         job.out = assistant;
+        job.code = code;
         const text = await finalizeJob(job);
         jobs.delete(key); // 落檔「之後」才移出 registry(見檔頭 job registry 註解)
         const aborted = !!job.aborted || !!job.restarting;

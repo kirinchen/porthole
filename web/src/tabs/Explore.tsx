@@ -68,7 +68,7 @@ import {
   ExportOutlined,
 } from '@ant-design/icons';
 import { replaceMermaidBlock } from '../lib/mermaidFlow';
-import { api, type TreeItem, type SearchFile } from '../lib/api';
+import { api, SaveConflictError, type TreeItem, type SearchFile } from '../lib/api';
 import Markdown from '../components/Markdown';
 import EnvView from '../components/EnvView';
 import Outline, { headingLineNumbers } from '../components/Outline';
@@ -88,11 +88,16 @@ interface Selected {
   content: string;
   markdown: boolean;
   isNew?: boolean; // 新檔尚未存到磁碟
+  /** 內容是磁碟上哪一版(存檔時當 base;SPEC §4.1 存檔衝突)。 */
+  rev?: string;
   /** 不抓文字內容、直接吃 raw 的檔:圖片 / 音訊 / 影片 / PDF 內嵌預覽;binary = 無法預覽只給下載。 */
   media?: MediaKind;
   excalidraw?: boolean; // .excalidraw 檔(自由白板,以 Excalidraw 編輯器開)
   env?: boolean; // .env 檔(預覽美化成 KEY/VALUE 表)
 }
+
+/** 開著的檔多久問一次「磁碟上變了嗎」。 */
+const EXT_POLL_MS = 3000;
 
 type MediaKind = 'image' | 'audio' | 'video' | 'pdf' | 'binary';
 const MEDIA_EXT: [MediaKind, RegExp][] = [
@@ -430,6 +435,12 @@ interface ExploreCtx {
   setDraft: (s: string) => void;
   saving: boolean;
   saveErr: string | null;
+  // 存檔衝突(SPEC §4.1)
+  extChanged: { path: string; gone: boolean } | null;
+  loadExternal: () => void;
+  ignoreExternal: () => void;
+  conflict: { path: string; gone: boolean; force: () => void } | null;
+  closeConflict: () => void;
   note: string | null;
   setNote: (s: string | null) => void;
   baseDir: string; // 新增/上傳的所在目錄(依選取節點)
@@ -584,7 +595,9 @@ export function ExploreProvider({ repo, children }: { repo: string; children: Re
     setDraft(v);
   }, []);
   // 每分頁的編輯狀態(editing + 未存草稿 + 編輯器頂端行),供切分頁 / 重載還原。
-  const tabStateRef = useRef(new Map<string, { editing: boolean; draft: string; initialLine: number }>());
+  const tabStateRef = useRef(new Map<string, { editing: boolean; draft: string; initialLine: number; rev?: string }>());
+  const selRef = useRef<Selected | null>(null);
+  selRef.current = sel;
   const editingRef = useRef(false);
   useEffect(() => {
     editingRef.current = editing;
@@ -612,6 +625,7 @@ export function ExploreProvider({ repo, children }: { repo: string; children: Re
         editing: true,
         draft: draftRef.current,
         initialLine: editorRef.current?.topLine() ?? 0,
+        rev: selRef.current?.path === p ? selRef.current.rev : undefined,
       });
     } else {
       tabStateRef.current.delete(p);
@@ -619,6 +633,14 @@ export function ExploreProvider({ repo, children }: { repo: string; children: Re
   }, []);
   const [saving, setSaving] = useState(false);
   const [saveErr, setSaveErr] = useState<string | null>(null);
+  // 開著的檔在磁碟上變了(編輯中才顯示提示;預覽中直接載入)。gone = 檔被刪了。
+  const [extChanged, setExtChanged] = useState<{ path: string; gone: boolean } | null>(null);
+  // 「先不管」按過的那一版,不再重複提示。
+  const extIgnoredRef = useRef<string | null>(null);
+  const extSeenRef = useRef<string | null>(null); // 目前提示的是哪一版
+  const savingRef = useRef(false); // 自己正在寫 → 輪詢看到的新版本是自己的
+  // 存檔被 409 擋下 → 問要不要強制覆蓋(force = 用同一份內容再存一次)。
+  const [conflict, setConflict] = useState<{ path: string; gone: boolean; force: () => void } | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [newOpen, setNewOpen] = useState(false);
   const [newPath, setNewPath] = useState('');
@@ -824,7 +846,9 @@ export function ExploreProvider({ repo, children }: { repo: string; children: Re
     setLoadingFile(true);
     try {
       const f = pre ?? (await api.file(repo, n.path));
-      setSel({ path: n.path, content: f.content, markdown: f.markdown, excalidraw: isExcalidraw(n.path), env: isEnv(n.path) });
+      // 續編的分頁:base 要沿用「草稿當初讀到的那一版」,不能換成剛讀到的新版(否則衝突檢查失效)。
+      const keep = tabStateRef.current.get(n.path);
+      setSel({ path: n.path, content: f.content, markdown: f.markdown, excalidraw: isExcalidraw(n.path), env: isEnv(n.path), rev: keep?.editing ? keep.rev : f.rev });
       setCurrentFile({ path: n.path, content: f.content }); // 供 ContentPick 推算行號
       setDrawerOpen(false); // 手機:選檔後關抽屜露出預覽
       // 還原該分頁編輯狀態(切回正在編輯的分頁 → 續編 + 未存草稿還在)。
@@ -909,7 +933,8 @@ export function ExploreProvider({ repo, children }: { repo: string; children: Re
         noteOpenTab(p, tabMode);
         setFolderView(null);
         setErr(null);
-        setSel({ path: p, content: f.content, markdown: f.markdown, excalidraw: isExcalidraw(p), env: isEnv(p) });
+        const keep = tabStateRef.current.get(p); // 續編的分頁沿用草稿當初的版本(同 onSelect)
+        setSel({ path: p, content: f.content, markdown: f.markdown, excalidraw: isExcalidraw(p), env: isEnv(p), rev: keep?.editing ? keep.rev : f.rev });
         setCurrentFile({ path: p, content: f.content });
         setSelPath(p);
         setBaseDir(parentDir(p));
@@ -1168,7 +1193,32 @@ export function ExploreProvider({ repo, children }: { repo: string; children: Re
     if (sel?.isNew) setSel(null); // 取消新檔 → 清掉
   };
 
-  const save = async () => {
+  /** 寫檔(帶版本戳);被 409 擋下 → 開衝突對話框,回 null。 */
+  const writeChecked = async (
+    target: Selected,
+    content: string,
+    force: boolean,
+    retry: () => void,
+  ): Promise<string | null> => {
+    savingRef.current = true;
+    try {
+      const { rev } = await api.writeFile(repo, target.path, content, 'utf8', {
+        base: target.isNew ? '' : target.rev,
+        force: force || undefined,
+      });
+      setExtChanged(null);
+      setConflict(null);
+      return rev;
+    } catch (e) {
+      if (!(e instanceof SaveConflictError)) throw e;
+      setConflict({ path: target.path, gone: e.rev === null, force: retry });
+      return null;
+    } finally {
+      savingRef.current = false;
+    }
+  };
+
+  const save = async (force = false) => {
     if (!sel) return;
     rememberExitHeading(); // 退編輯前(編輯器仍在)記住頂端位置
     setSaving(true);
@@ -1177,9 +1227,10 @@ export function ExploreProvider({ repo, children }: { repo: string; children: Re
       // 讀 draftRef(同步最新)而非 draft state:GUI 編輯器(如表格)可能剛在
       // 失焦時才寫回 draft,draft state 尚未 re-render;draftRef 一律最新。
       const latest = draftRef.current;
-      await api.writeFile(repo, sel.path, latest);
+      const rev = await writeChecked(sel, latest, force, () => void save(true));
+      if (rev === null) return; // 被擋下:留在編輯器,草稿還在
       const wasNew = sel.isNew;
-      setSel({ ...sel, content: latest, isNew: false });
+      setSel({ ...sel, content: latest, isNew: false, rev });
       setEditing(false);
       tabStateRef.current.delete(sel.path); // 已存 → 清掉該分頁未存草稿記錄
       setNote(`已儲存 ${sel.path}`);
@@ -1195,13 +1246,15 @@ export function ExploreProvider({ repo, children }: { repo: string; children: Re
   // (與 save() 不同,save() 會 setEditing(false))。讀 draftRef 取最新內容(避免 state 非同步)。
   useEffect(() => {
     if (!editing || !sel) return;
-    const onSaveFile = () => {
+    const stay = (force: boolean) => {
       void (async () => {
         setSaving(true);
         setSaveErr(null);
         try {
-          await api.writeFile(repo, sel.path, draftRef.current);
-          setSel({ ...sel, content: draftRef.current, isNew: false });
+          const latest = draftRef.current;
+          const rev = await writeChecked(sel, latest, force, () => stay(true));
+          if (rev === null) return;
+          setSel({ ...sel, content: latest, isNew: false, rev });
           setNote(`已儲存 ${sel.path}`);
         } catch (e) {
           setSaveErr((e as Error).message);
@@ -1210,8 +1263,10 @@ export function ExploreProvider({ repo, children }: { repo: string; children: Re
         }
       })();
     };
+    const onSaveFile = () => stay(false);
     window.addEventListener('porthole:save-file', onSaveFile);
     return () => window.removeEventListener('porthole:save-file', onSaveFile);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editing, sel, repo]);
 
   // 編輯模式 Ctrl/Cmd+S → 存檔但「不離開編輯」(派 porthole:save-file 給上方 listener)。
@@ -1254,28 +1309,78 @@ export function ExploreProvider({ repo, children }: { repo: string; children: Re
       setReloadSeq((n) => n + 1); // raw 預覽(圖片 / 媒體):換 src cache-bust 重抓
       return;
     }
-    const path = sel.path;
+    loadFromDisk(sel.path);
+  };
+
+  /** 重抓開著的檔(編輯中連草稿一起換掉)。msg = 載入後提示一行。 */
+  const loadFromDisk = (path: string, msg?: string) => {
     api
       .file(repo, path)
       .then((f) => {
-        setSel({ path, content: f.content, markdown: f.markdown, excalidraw: isExcalidraw(path), env: isEnv(path) });
+        if (selRef.current?.path !== path) return; // 等待期間切走了
+        setSel({ path, content: f.content, markdown: f.markdown, excalidraw: isExcalidraw(path), env: isEnv(path), rev: f.rev });
         setCurrentFile({ path, content: f.content });
-        if (editing) setDraftSync(f.content); // 同步編輯草稿
+        if (editingRef.current) setDraftSync(f.content); // 同步編輯草稿
         setReloadSeq((n) => n + 1); // 換 key 讓 CM6 編輯器以新內容 remount
+        setExtChanged(null);
+        setConflict(null);
+        if (msg) setNote(msg);
       })
       .catch((e: Error) => setErr(e.message));
   };
+  const loadFromDiskRef = useRef(loadFromDisk);
+  loadFromDiskRef.current = loadFromDisk;
+
+  // 開著的文字檔:每 3 秒問一次版本(分頁在背景不問)。預覽中變了 → 直接載入;
+  // 編輯中(含 .excalidraw 白板、預覽裡打開的全螢幕圖)變了 → 只提示,不動使用者的東西。
+  const watchPath = sel && !sel.media && !sel.isNew && sel.rev !== undefined ? sel.path : null;
+  const watchRev = sel?.rev;
+  useEffect(() => {
+    setExtChanged(null);
+    extIgnoredRef.current = null;
+    if (!watchPath) return;
+    let stopped = false;
+    const timer = setInterval(() => {
+      if (stopped || savingRef.current || document.visibilityState !== 'visible') return;
+      api
+        .fileRev(repo, watchPath)
+        .then(({ rev }) => {
+          const cur = selRef.current;
+          if (stopped || savingRef.current || cur?.path !== watchPath || cur.rev !== watchRev) return;
+          if (rev === watchRev) {
+            setExtChanged(null);
+            return;
+          }
+          const busy = editingRef.current || !!cur.excalidraw || !!document.querySelector('[data-loc="mermaid:full"]');
+          if (!busy && rev !== null) {
+            loadFromDiskRef.current(watchPath, `${watchPath} 已在別處變更,已載入新內容`);
+            return;
+          }
+          if (extIgnoredRef.current === (rev ?? 'gone')) return;
+          setExtChanged({ path: watchPath, gone: rev === null });
+          extSeenRef.current = rev ?? 'gone';
+        })
+        .catch(() => {
+          /* 問不到 → 下一拍再試 */
+        });
+    }, EXT_POLL_MS);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
+  }, [repo, watchPath, watchRev]);
 
   // 直接把內容寫進目前開啟檔(Excalidraw 等非文字編輯器存檔用,不走 draft)。
   const saveFileContent = useCallback(
-    async (content: string) => {
+    async (content: string, force = false) => {
       const cur = sel;
       if (!cur) return;
       setSaving(true);
       setSaveErr(null);
       try {
-        await api.writeFile(repo, cur.path, content);
-        setSel({ ...cur, content, isNew: false });
+        const rev = await writeChecked(cur, content, force, () => void saveFileContentRef.current(content, true));
+        if (rev === null) return;
+        setSel({ ...cur, content, isNew: false, rev });
         setCurrentFile({ path: cur.path, content });
         setNote(`已儲存 ${cur.path}`);
         if (cur.isNew) reloadTree(); // 新檔(如新建 .excalidraw)首存 → 讓它出現在樹
@@ -1286,8 +1391,11 @@ export function ExploreProvider({ repo, children }: { repo: string; children: Re
         setSaving(false);
       }
     },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     [sel, repo],
   );
+  const saveFileContentRef = useRef(saveFileContent);
+  saveFileContentRef.current = saveFileContent;
 
   // 新檔:只填名,建在 baseDir 下(可含子路徑)。
   const createNew = () => {
@@ -1538,6 +1646,14 @@ export function ExploreProvider({ repo, children }: { repo: string; children: Re
     setDraft: setDraftSync,
     saving,
     saveErr,
+    extChanged,
+    loadExternal: () => sel && loadFromDisk(sel.path, `已載入 ${sel.path} 的新內容`),
+    ignoreExternal: () => {
+      extIgnoredRef.current = extSeenRef.current;
+      setExtChanged(null);
+    },
+    conflict,
+    closeConflict: () => setConflict(null),
     note,
     setNote,
     baseDir,
@@ -2171,6 +2287,59 @@ export function ExplorePreview() {
         onClose={() => setImgOpen(false)}
         onInsert={(rel) => c.editorRef.current?.insertAtCursor(`![](${rel})`)}
       />
+
+      {c.extChanged && c.extChanged.path === c.sel?.path && (
+        <div style={{ padding: '8px 12px 0' }} data-loc="explore:ext-changed">
+          <Alert
+            type="warning"
+            showIcon
+            message={
+              c.extChanged.gone
+                ? '這個檔已在別處被刪除(存檔會被擋下,可選擇強制寫回)'
+                : '這個檔已在別處變更(可能是 agent 改的)—— 直接存檔會被擋下'
+            }
+            action={
+              <>
+                {!c.extChanged.gone && (
+                  <Button size="small" type="primary" onClick={c.loadExternal} data-loc="explore:ext-changed:load">
+                    載入新內容(放棄我的修改)
+                  </Button>
+                )}
+                <Button size="small" onClick={c.ignoreExternal} style={{ marginLeft: 8 }} data-loc="explore:ext-changed:ignore">
+                  先不管
+                </Button>
+              </>
+            }
+          />
+        </div>
+      )}
+
+      {/* 用 Modal 不用頁內提示:圖的全螢幕編輯器(zIndex 900)蓋住整頁,頁內提示會看不到。 */}
+      <Modal
+        title="沒有存檔:這個檔已在別處變更"
+        open={!!c.conflict}
+        onCancel={c.closeConflict}
+        footer={[
+          <Button key="keep" onClick={c.closeConflict} data-loc="explore:conflict:keep">
+            回去繼續編輯
+          </Button>,
+          !c.conflict?.gone && (
+            <Button key="load" onClick={c.loadExternal} data-loc="explore:conflict:load">
+              載入新內容(放棄我的修改)
+            </Button>
+          ),
+          <Button key="force" danger onClick={() => c.conflict?.force()} data-loc="explore:conflict:force">
+            強制覆蓋
+          </Button>,
+        ]}
+      >
+        <Typography.Paragraph data-loc="explore:conflict">
+          <Typography.Text code>{c.conflict?.path}</Typography.Text>{' '}
+          {c.conflict?.gone
+            ? '在你編輯期間被刪除了。強制覆蓋會把它寫回來。'
+            : '在你編輯期間被改過(可能是 agent 改的)。強制覆蓋會蓋掉對方的修改。'}
+        </Typography.Paragraph>
+      </Modal>
 
       {(c.note || c.saveErr) && (
         <div style={{ padding: '8px 12px 0' }}>
