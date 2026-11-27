@@ -1,9 +1,11 @@
 /**
  * chat route — 對話。
- *  POST   /api/:repo/chat                   body {thread, prompt, link?, model?, effort?} → SSE 串流 claude -p
+ *  POST   /api/:repo/chat                   body {thread, prompt, link?, model?, effort?, pin?, context?} → SSE 串流 claude -p
+ *                                           pin = 固定檔名(改名只改標題);context = {agent,view,item,route} 項目脈絡
+ *                                           (agent/View 外殼,Tide #298;經 hub 來的一律 pin)
  *                                            (綁了終端機 session 的對話改走 hc send / --resume,SPEC §4.2.3)
  *  GET    /api/:repo/chat/threads           列 <repo>/doc/chat/*.md(含 title / link)
- *  GET    /api/:repo/chat/threads/:thread   讀某 thread
+ *  GET    /api/:repo/chat/threads/:thread   讀某 thread(?turns=1 另附解析好的 turns)
  *  POST   /api/:repo/chat/threads/:t/rename body {to?} → 手動改名 / 自動命名
  *  DELETE /api/:repo/chat/threads/:thread   刪掉那條對話的檔(還在跑 → 409)
  *  GET    /api/:repo/chat/for-file?path=    某個檔的「預設對話」是哪一條(SPEC §4.2.1)
@@ -37,7 +39,13 @@ import {
   linkContext,
   mentionedAgents,
   agentContext,
+  readPin,
+  setPin,
+  cleanItemContext,
+  itemContext,
+  itemTitle,
 } from '../lib/chat-link.ts';
+import { viaHub } from '../lib/hub-gate.ts';
 import { parseTurns, shortText, inboxState, type SummaryTurn } from '../lib/chat-summary.ts';
 import { seenStore } from '../lib/chat-seen.ts';
 import {
@@ -394,14 +402,17 @@ export default async function chatRoutes(app: FastifyInstance) {
     },
   );
 
-  app.get<{ Params: { repo: string; thread: string } }>(
+  app.get<{ Params: { repo: string; thread: string }; Querystring: { turns?: string } }>(
     '/api/:repo/chat/threads/:thread',
     async (req, reply) => {
       const rel = `${CHAT_DIR}/${safeThread(req.params.thread)}.md`;
       const target = guard.resolveInRepo(req.params.repo, rel);
       try {
         const content = await fs.readFile(target, 'utf8');
-        return { content, binding: bindingView(req.params.repo, safeThread(req.params.thread)) };
+        const binding = bindingView(req.params.repo, safeThread(req.params.thread));
+        // ?turns=1:外殼(hub)不必自己解析 markdown(role = user / assistant,同收件匣摘要)
+        if (req.query.turns === '1') return { content, binding, title: readH1(content), turns: parseTurns(content) };
+        return { content, binding };
       } catch {
         return reply.code(404).send({ error: 'thread not found' });
       }
@@ -475,6 +486,7 @@ export default async function chatRoutes(app: FastifyInstance) {
       }
       const done = () => ({ name: oldName, title: title || readH1(content), link: readLink(content) });
       if (!slug) return done(); // 只改標題,檔名不動
+      if (readPin(content)) return done(); // 固定檔名(外殼的 <view>-<item>):只改標題
 
       // 綁檔的 thread:只換 `<slug>` 段,`-<file>-<hex12>` 後綴保持不動(SPEC §4.2.1)。
       const link = readLink(content);
@@ -499,7 +511,15 @@ export default async function chatRoutes(app: FastifyInstance) {
 
   app.post<{
     Params: { repo: string };
-    Body: { thread?: string; prompt?: string; link?: string; model?: string; effort?: string };
+    Body: {
+      thread?: string;
+      prompt?: string;
+      link?: string;
+      model?: string;
+      effort?: string;
+      pin?: boolean;
+      context?: unknown;
+    };
   }>('/api/:repo/chat', async (req, reply) => {
     const repo = req.params.repo;
     const prompt = (req.body?.prompt ?? '').trim();
@@ -514,6 +534,9 @@ export default async function chatRoutes(app: FastifyInstance) {
     const effort = EFFORTS.includes(req.body?.effort as never) ? req.body?.effort : undefined;
     // 綁檔對話:link = 那個檔的 repo 相對路徑(SPEC §4.2.1)。
     const link = relPath(req.body?.link);
+    // agent/View 外殼(Tide #298):項目脈絡 + 固定檔名。經 hub 來的一律固定(外殼靠檔名找回那條)。
+    const ctx = cleanItemContext(req.body?.context);
+    const pin = req.body?.pin === true || viaHub(req.headers);
 
     let cwd = guard.repoRoot(repo); // CWD = repo root
     const file = guard.resolveInRepo(repo, `${CHAT_DIR}/${thread}.md`); // 寫入面:只允許 doc/chat/
@@ -566,6 +589,10 @@ export default async function chatRoutes(app: FastifyInstance) {
       priorRaw = setLink(priorRaw, link);
       await fs.writeFile(file, priorRaw, 'utf8');
     }
+    if (pin && !readPin(priorRaw)) {
+      priorRaw = setPin(priorRaw, ctx ? itemTitle(ctx, thread) : thread);
+      await fs.writeFile(file, priorRaw, 'utf8');
+    }
 
     // 先寫 human turn
     await fs.appendFile(file, `\n## 🧑 Human · ${nowIso()}\n\n${prompt}\n`);
@@ -594,9 +621,10 @@ export default async function chatRoutes(app: FastifyInstance) {
     const agents = mentionedAgents(prompt, await listRepos(), repo);
     // 接續終端機的 session:它自己記得上文與綁的檔,不再把整條 thread 餵一次。
     // PORTHOLE_RELAY=1 → discuss 的 hook 這輪只推進 cursor、不寫檔(Human / Assistant 由這裡寫)。
+    const item = ctx ? itemContext(ctx) : '';
     const full = resume
-      ? agentContext(agents) + prompt
-      : (link ? linkContext(repo, link) : '') + agentContext(agents) + buildContextPrompt(priorRaw, prompt);
+      ? item + agentContext(agents) + prompt
+      : (link ? linkContext(repo, link) : '') + item + agentContext(agents) + buildContextPrompt(priorRaw, prompt);
     const run = runClaude(full, cwd, {
       yolo: true,
       model,

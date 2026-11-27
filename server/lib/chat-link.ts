@@ -126,3 +126,68 @@ export function agentContext(agents: readonly string[]): string {
     '\n\n'
   );
 }
+
+/* ------------------------------------------------------------------ *
+ * 固定檔名(pin)—— agent/View 外殼的「一個項目一條對話」(Tide #298)
+ *
+ * 外殼用 `<view>-<item>` 當 thread 名找回同一條;被改名(自動或手動)下次就找不到。
+ * 檔頭記一行 `<!-- porthole:pin -->`:改名只改標題(H1),檔名不動。
+ * ------------------------------------------------------------------ */
+const PIN_RE = /<!--\s*porthole:pin\s*-->/;
+export function readPin(content: string): boolean {
+  return PIN_RE.test(content);
+}
+
+/** 補上 pin 註記(已有就原樣)。沒有 H1 先補 `# <title>`,pin 緊接在 H1(與 link 註記)下面。 */
+export function setPin(content: string, title: string): string {
+  if (PIN_RE.test(content)) return content;
+  let body = content;
+  if (!/^#\s+\S/m.test(body)) body = `# ${title}\n${body.startsWith('\n') ? '' : '\n'}${body}`;
+  const lines = body.split('\n');
+  let at = lines.findIndex((l) => /^#\s+\S/.test(l)) + 1;
+  if (LINK_RE.test(lines[at] ?? '')) at += 1;
+  lines.splice(at, 0, '<!-- porthole:pin -->');
+  return lines.join('\n');
+}
+
+export interface ItemContext {
+  agent?: string;
+  view?: string;
+  item?: string;
+  route?: string;
+}
+
+/** 單行、限長、去控制字元(外殼傳來的字串不能變成多段指示)。 */
+function oneLine(v: unknown, max = 200): string {
+  if (typeof v !== 'string') return '';
+  return v.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, max);
+}
+
+/** 外殼送出的 context → 乾淨的 ItemContext;一個欄位都沒有 → null。 */
+export function cleanItemContext(raw: unknown): ItemContext | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  const c: ItemContext = {};
+  for (const k of ['agent', 'view', 'item', 'route'] as const) {
+    const v = oneLine(r[k]);
+    if (v) c[k] = v;
+  }
+  return Object.keys(c).length ? c : null;
+}
+
+/** 這條對話在講哪一筆(每輪都帶,同 linkContext 的位置)。 */
+export function itemContext(c: ItemContext): string {
+  return (
+    '[porthole 項目脈絡]\n' +
+    (c.agent ? `agent: ${c.agent}\n` : '') +
+    (c.view ? `View: ${c.view}\n` : '') +
+    `項目: ${c.item ?? '(清單,沒有指定項目)'}\n` +
+    (c.route ? `頁面: ${c.route}\n` : '') +
+    '這段對話綁在上面那個項目上;「這筆 / 這個」指的就是它。改了資料,回報:改了什麼 → 為什麼 → 還有什麼沒做。\n\n'
+  );
+}
+
+/** 新的固定對話的標題:`<agent> · <view> · <item>`。 */
+export function itemTitle(c: ItemContext, fallback: string): string {
+  return [c.agent, c.view, c.item].filter(Boolean).join(' · ') || fallback;
+}

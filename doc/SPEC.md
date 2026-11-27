@@ -57,6 +57,7 @@ Node 走 nvm 管理。前端 strict TS,`no-explicit-any` 比照 InRay 從嚴。
 - **repo 裡的 HTML / SVG 不得與 porthole 同源執行**(同網域上有 YOLO 的 `/api/:repo/chat` 與寫檔 API;`server/lib/sandbox.ts`):
   - 回 HTML 時帶 `Content-Security-Policy: sandbox allow-scripts allow-modals allow-pointer-lock`(**不給 `allow-same-origin`**),SVG / XML 帶純 `sandbox`;所有 raw 回應帶 `X-Content-Type-Options: nosniff`。iframe 內或直接開網址都是 opaque origin。
   - `/api/*` 拒收 `Origin: null` 與 `Sec-Fetch-Site: cross-site` 的請求(403)—— sandbox 文件送的 simple request 不必過 CORS preflight 就會到後端,只靠 CORS 擋不住副作用。
+  - **經 8443 hub 代理來的請求**(帶 `X-Forwarded-Prefix`;hub 一律加、且不轉送 client 自帶的 `x-forwarded-*`)只放行 agent/View 外殼對話那幾支:`POST /api/<repo>/chat`、`GET /api/<repo>/chat/threads/<t>`、`POST …/threads/<t>/seen`、`GET|DELETE /api/<repo>/chat/jobs/<t>`,且 `<repo>` 要在 `PORTHOLE_HUB_REPOS`(預設 `foghorn,aura-stream`);其餘(檔案 API、列表、改名、刪除、收件匣、SPA、`/run`)一律 403(`server/lib/hub-gate.ts`)。原因:8443 上的 View iframe 是各 repo 寫的 JS、與外殼同源,整包 porthole 掛上去就等於跟 porthole 同源。**殘餘風險**:同源的 View JS 仍能對白名單 repo 送對話(= 在那個 repo 起 YOLO `claude -p`),要根除得讓 View 不與外殼同源(iframe sandbox 或另開 origin),由 seamount / Kirin 定。
 - **預設綁 `127.0.0.1`(loopback)**。綁定由 repo root 的 `.env` 之 `HOST` 決定(`server/env.ts` 載入;設定範本 `.env.example`)。
   - **正式部署綁 tailscale 網卡 IP**(網址 **http://<your-tailscale-ip>:4321**)→ **只 tailnet 可達**,不開 LAN、也不綁 loopback。等於用 **tailnet 成員身分當網路層認證**,收掉 LAN 破口。本機開瀏覽器也走 tailscale 網址。部署見 `RUN.md`「systemd 常駐」+ `deploy/`。
   - **不要綁 `0.0.0.0`**:那會連 LAN 整段一起開;porthole 無認證(§8),只在完全信任的網路才可。預設值仍維持 `127.0.0.1`,放寬綁定屬部署時的顯式決定(改 `.env`,不改 code 預設)。
@@ -313,6 +314,14 @@ porthole 送出 → 看綁定:
 
 ---
 
+
+#### 4.2.4 agent/View 外殼的對話(2026-11-27,Tide #298)
+
+- 8443 hub 的 `/a/<agent>/<view>?item=` 外殼右邊改用 porthole 對話:紀錄落在 `<repo>/doc/chat/<view>-<item>.md`(沒 item = `<view>.md`),格式同一般對話、進 git。agent → repo:foghorn → foghorn、aura → aura-stream(外殼對照)。
+- **固定檔名(pin)**:`POST /api/:repo/chat` 帶 `pin: true`(經 hub 來的一律視為 pin)→ 檔頭寫 `<!-- porthole:pin -->`,新檔順便補 `# <agent> · <view> · <item>`。之後自動 / 手動改名**只改標題(H1),檔名不動**,外殼下次用同一個名字找得回來。
+- **項目脈絡**:body 帶 `context: {agent, view, item, route}`(各欄單行、≤200 字、去控制字元)→ 每輪在 prompt 前加 `[porthole 項目脈絡]` 區塊(位置同綁檔脈絡),agent 知道「這筆」是哪一筆。綁終端機 session 走 `hc send` 的那條不帶(只送使用者原話)。
+- `GET /api/:repo/chat/threads/:t?turns=1` 另附 `title` 與解析好的 `turns`(role = user / assistant),外殼不必自己解析 markdown。
+- 人設 / 「對外先列計畫」等規則放各 repo 的 CLAUDE.md(`claude -p` 在 repo root 跑,自動讀到);porthole 不另外帶。
 
 #### 4.2.2 統一收件匣來源(seamount,Tide #228 契約 v1)
 
