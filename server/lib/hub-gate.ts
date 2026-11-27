@@ -1,15 +1,14 @@
 /**
- * 8443 hub(seamount/hub)代理進來的請求只放行「外殼右邊的對話」那幾支(Tide #298)。
+ * 經 hub(反向代理)進來的請求只放行「agent/View 外殼右邊的對話」那幾支(SPEC §2、§4.2.4)。
  *
- * 為什麼要擋:hub 的 agent/View 外殼與各 agent 的 View iframe 都在 8443 同一個 origin,
- * View 是各 repo 自己寫的 HTML/JS(沒 sandbox)。porthole 整包掛上 8443 = 那些 JS 跟
- * porthole 同源,能讀寫所有 repo 的檔、在任何 repo 起 claude -p(SPEC §2「repo 的 HTML 不得與
+ * 為什麼要擋:hub 上還有別的服務與各 repo 自己寫的頁面。porthole 整包掛在 hub 上,跟那些頁面
+ * 同源的 JS 就能讀寫所有 repo 的檔、在任何 repo 起 claude -p(SPEC §2「repo 的 HTML 不得與
  * porthole 同源」)。所以經 hub 來的請求(hub 一律加 X-Forwarded-Prefix,且不轉送 client 自帶的
- * x-forwarded-*)只認對話 API + 白名單 repo,其餘 403。tailnet 直連(沒有這個 header)照舊。
+ * x-forwarded-*)只認對話 API + 白名單 repo,其餘 403。直連(沒有這個 header)照舊。
  */
 
-/** 外殼能對話的 repo(agent 名 → repo 名由外殼對照:foghorn → foghorn、aura → aura-stream)。 */
-export const HUB_REPOS: readonly string[] = (process.env.PORTHOLE_HUB_REPOS ?? 'foghorn,aura-stream')
+/** 外殼能對話的 repo,`.env` 的 `PORTHOLE_HUB_REPOS`(逗號分隔)。沒設 = 經 hub 一律不放行。 */
+export const HUB_REPOS: readonly string[] = (process.env.PORTHOLE_HUB_REPOS ?? '')
   .split(',')
   .map((s) => s.trim())
   .filter(Boolean);

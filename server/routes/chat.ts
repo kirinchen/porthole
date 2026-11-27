@@ -2,7 +2,7 @@
  * chat route — 對話。
  *  POST   /api/:repo/chat                   body {thread, prompt, link?, model?, effort?, pin?, context?} → SSE 串流 claude -p
  *                                           pin = 固定檔名(改名只改標題);context = {agent,view,item,route} 項目脈絡
- *                                           (agent/View 外殼,Tide #298;經 hub 來的一律 pin)
+ *                                           (agent/View 外殼;經 hub 來的一律 pin)
  *                                            (綁了終端機 session 的對話改走 hc send / --resume,SPEC §4.2.3)
  *  GET    /api/:repo/chat/threads           列 <repo>/doc/chat/*.md(含 title / link)
  *  GET    /api/:repo/chat/threads/:thread   讀某 thread(?turns=1 另附解析好的 turns)
@@ -12,7 +12,7 @@
  *  GET    /api/:repo/chat/jobs/:thread      那輪還在跑嗎
  *  DELETE /api/:repo/chat/jobs/:thread      中斷那輪
  *  GET    /api/chat/engine                  可選的 model / effort(前端 ⚙ 用)
- *  GET    /api/chat/summary                 統一收件匣來源(seamount,Tide #228 契約 v1):全部 repo 的串
+ *  GET    /api/chat/summary                 統一收件匣來源(契約 v1):全部 repo 的串
  *  POST   /api/:repo/chat/threads/:t/seen   Owner 打開 / 看著這條 → seen = now
  *
  * 寫入面收斂(SPEC §2):Chat 只寫 <repo>/doc/chat/,經 path-guard。
@@ -304,7 +304,7 @@ export default async function chatRoutes(app: FastifyInstance) {
   app.get('/api/chat/engine', async () => ({ engine: 'claude', models: MODELS, efforts: EFFORTS }));
 
   /**
-   * 統一收件匣來源(seamount 拉,Tide #228 契約 v1)。唯讀、零 LLM。
+   * 統一收件匣來源(契約 v1)。唯讀、零 LLM。
    * 列所有 repo 的 doc/chat/*.md 裡有對話的(同對話列表;刪掉的檔自然不列)。任一條出錯就跳過那條,
    * 不讓一個壞檔把整個 porthole 判成 unknown。
    */
@@ -534,7 +534,7 @@ export default async function chatRoutes(app: FastifyInstance) {
     const effort = EFFORTS.includes(req.body?.effort as never) ? req.body?.effort : undefined;
     // 綁檔對話:link = 那個檔的 repo 相對路徑(SPEC §4.2.1)。
     const link = relPath(req.body?.link);
-    // agent/View 外殼(Tide #298):項目脈絡 + 固定檔名。經 hub 來的一律固定(外殼靠檔名找回那條)。
+    // agent/View 外殼:項目脈絡 + 固定檔名。經 hub 來的一律固定(外殼靠檔名找回那條)。
     const ctx = cleanItemContext(req.body?.context);
     const pin = req.body?.pin === true || viaHub(req.headers);
 

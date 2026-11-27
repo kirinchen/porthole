@@ -128,7 +128,7 @@ export function agentContext(agents: readonly string[]): string {
 }
 
 /* ------------------------------------------------------------------ *
- * 固定檔名(pin)—— agent/View 外殼的「一個項目一條對話」(Tide #298)
+ * 固定檔名(pin)—— agent/View 外殼的「一個項目一條對話」
  *
  * 外殼用 `<view>-<item>` 當 thread 名找回同一條;被改名(自動或手動)下次就找不到。
  * 檔頭記一行 `<!-- porthole:pin -->`:改名只改標題(H1),檔名不動。

@@ -1,5 +1,5 @@
 /**
- * 統一收件匣摘要(seamount 的 GET /api/chat/summary,Tide #228 契約 v1)的純函式部分。
+ * 統一收件匣摘要(GET /api/chat/summary,契約 v1)的純函式部分。
  * 零 LLM、唯讀:只看對話檔的 turn 標頭 + job registry + seen 紀錄。
  */
 
