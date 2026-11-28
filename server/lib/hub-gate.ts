@@ -23,6 +23,7 @@ const ROUTES: readonly { method: string; re: RegExp }[] = [
   { method: 'POST', re: /^\/api\/([^/]+)\/chat\/threads\/[^/]+\/seen$/ }, // 看過
   { method: 'GET', re: /^\/api\/([^/]+)\/chat\/jobs\/[^/]+$/ }, // 還在跑嗎
   { method: 'DELETE', re: /^\/api\/([^/]+)\/chat\/jobs\/[^/]+$/ }, // 中斷
+  { method: 'POST', re: /^\/api\/([^/]+)\/chat\/threads\/[^/]+\/herdr$/ }, // 轉 Herdr(另受 PORTHOLE_HERDR_REPOS 管)
 ];
 
 /** 經 hub 的這個請求放不放行。url 是 hub 去掉前綴後的 path(可帶 query)。 */
