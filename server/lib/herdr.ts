@@ -2,7 +2,7 @@
  * 轉 Herdr —— 把一條對話交給一個看得到、接得手的終端機 agent(SPEC §4.2.5)。
  *
  * 在 repo root 用 `hc run` 開一個 herdr terminal 跑互動式 claude,第一句是
- * `/discuss --thread <thread>`:由**那個 session 自己**把這條對話綁上去(綁定表仍然只有終端機那邊寫,
+ * `/discuss:discuss --thread <thread>`(指令名可用 `PORTHOLE_HERDR_DISCUSS` 換):由**那個 session 自己**把這條對話綁上去(綁定表仍然只有終端機那邊寫,
  * SPEC §2)。綁好之後網頁送的話照 §4.2.3 走 `hc send`。
  *
  * 邊界(全部靠 code):
@@ -23,6 +23,14 @@ export const HERDR_REPOS: readonly string[] = (process.env.PORTHOLE_HERDR_REPOS 
 
 /** 終端機裡跑的 claude(預設 PATH 上的;程式的環境來自 herdr-core,不是 porthole)。 */
 const CLAUDE = process.env.PORTHOLE_HERDR_CLAUDE || 'claude';
+/**
+ * 綁對話用的 slash 指令(plugin 指令的全名;裝法不同名字可能不同 → `.env` 可換)。
+ * 只收一個 `/名字` token,不合格就用預設 —— 這是要交給 agent 執行的第一句,不收任意字串。
+ */
+export function discussCommand(raw = process.env.PORTHOLE_HERDR_DISCUSS): string {
+  return raw && /^\/[A-Za-z0-9_-]+(:[A-Za-z0-9_-]+)?$/.test(raw) ? raw : '/discuss:discuss';
+}
+const DISCUSS = discussCommand();
 const RUN_TIMEOUT_MS = 20_000;
 const RPC_TIMEOUT_MS = 8_000;
 
@@ -37,8 +45,8 @@ export function herdrName(repo: string, thread: string): string {
 }
 
 /** `hc run` 的參數(純函式;`hc` 的旗標一定在 `--` 前,否則會變成 claude 的參數)。 */
-export function herdrRunArgs(name: string, cwd: string, thread: string, claude = CLAUDE): string[] {
-  return ['run', '--bg', '--no-parent', '--name', name, '--cwd', cwd, '--json', '--', claude, `/discuss --thread ${thread}`];
+export function herdrRunArgs(name: string, cwd: string, thread: string, claude = CLAUDE, discuss = DISCUSS): string[] {
+  return ['run', '--bg', '--no-parent', '--name', name, '--cwd', cwd, '--json', '--', claude, `${discuss} --thread ${thread}`];
 }
 
 /** Herdr App 側邊欄的 Tab 名:對話名(太長截掉)。 */

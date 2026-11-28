@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { herdrName, herdrRunArgs, herdrTabName, placeInLayout, type AppSpace } from './herdr.ts';
+import { discussCommand, herdrName, herdrRunArgs, herdrTabName, placeInLayout, type AppSpace } from './herdr.ts';
 import { hcEnv } from './hc.ts';
 
 test('herdrName:hc 收的字元、≤32、同一條對話同一個名字、不同對話不撞', () => {
@@ -17,7 +17,7 @@ test('herdrRunArgs:旗標都在 -- 前,沒有 kill / force / skip-permissions', 
   const args = herdrRunArgs('ph-x-abc123', '/base/repo-a', 'drafts-ev-0006', 'claude');
   const dash = args.indexOf('--');
   assert.ok(args.indexOf('--json') < dash && args.indexOf('--name') < dash && args.indexOf('--cwd') < dash);
-  assert.deepEqual(args.slice(dash + 1), ['claude', '/discuss --thread drafts-ev-0006']);
+  assert.deepEqual(args.slice(dash + 1), ['claude', '/discuss:discuss --thread drafts-ev-0006']);
   for (const bad of ['--force', '--keep', '--dangerously-skip-permissions', 'kill', '--on']) assert.ok(!args.includes(bad));
 });
 
@@ -53,4 +53,16 @@ test('hcEnv:剝 TMUX / CLAUDECODE / HC_TERMINAL_ID 與密鑰,其他留著', () =
     DB_PASSWORD: 's',
   });
   assert.deepEqual(Object.keys(env).sort(), ['HOME', 'PATH']);
+});
+
+test('discussCommand:預設 /discuss:discuss;env 只收一個 /名字 token', () => {
+  assert.equal(discussCommand(undefined), '/discuss:discuss');
+  assert.equal(discussCommand(''), '/discuss:discuss');
+  assert.equal(discussCommand('/discuss'), '/discuss');
+  assert.equal(discussCommand('/my-plugin:discuss'), '/my-plugin:discuss');
+  for (const bad of ['discuss', '/discuss rm -rf', '/a:b:c', '/x\n/y', '/discuss --thread x']) {
+    assert.equal(discussCommand(bad), '/discuss:discuss');
+  }
+  const args = herdrRunArgs('n', '/r', 't', 'claude', '/x:y');
+  assert.equal(args.at(-1), '/x:y --thread t');
 });

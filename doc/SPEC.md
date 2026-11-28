@@ -56,7 +56,7 @@ Node 走 nvm 管理。前端 strict TS,`no-explicit-any` 比照 InRay 從嚴。
 - **2026-11-28 再放寬一格:`hc run`(轉 Herdr,§4.2.5;Owner 決定)**。上面那條窄路原本只有 `get` / `send`;現在多一個「在 repo root 開一個新的終端機跑 claude」。理由:外殼與網頁要能把一條對話交給看得到、接得手的終端機 agent,而 hub 不 spawn agent,開的人只能是本來就擁有對話與綁定的 porthole。邊界:
   - **預設關閉**:`.env` 的 `PORTHOLE_HERDR_REPOS` 沒設 → 404;只開名單裡的 repo。沒有 hc → 503,不影響其他功能。
   - **只開新的**:terminal 名由 porthole 從 repo + thread 算(`ph-<thread>-<雜湊>`),同名還活著就不碰、回 `exists`。沒有任何 kill / `--force`;claude **不帶** `--dangerously-skip-permissions`,要權限時停下來等人。cwd = repo root(path-guard),瀏覽器決定不了程式、參數、位置。
-  - **綁定仍只由終端機那邊寫**:porthole 只把第一句 `/discuss --thread <thread>` 交給那個 claude,由它自己寫綁定表;porthole 依舊沒有寫綁定的 API。
+  - **綁定仍只由終端機那邊寫**:porthole 只把第一句 `/discuss:discuss --thread <thread>` 交給那個 claude,由它自己寫綁定表;porthole 依舊沒有寫綁定的 API。
   - 子程序環境剝掉 `TMUX` / `CLAUDECODE` / `HC_TERMINAL_ID` / `HC_SCOPE` 與看起來像密鑰的變數(`server/lib/hc.ts` `hcEnv`)。
 - **仍要誠實聲明的一條**:`claude -p` 帶 `--dangerously-skip-permissions`(否則 agent 多數動作被權限提示卡住),所以 chat agent 在 CWD 下能讀寫檔、執行指令。擋它的是 path-guard 給的 CWD 與寫入面,**不是 prompt**;porthole 無認證(§8),對外的前提仍是「只在 tailnet 內、無未授權者可達」。
 - **repo 裡的 HTML / SVG 不得與 porthole 同源執行**(同網域上有 YOLO 的 `/api/:repo/chat` 與寫檔 API;`server/lib/sandbox.ts`):
@@ -344,10 +344,10 @@ POST /api/:repo/chat/threads/:thread/herdr   body: {context?, pin?}
 ```
 
 - 對話檔還不在就先建(只有標題;經 hub 或 `pin:true` 照 §4.2.4 寫固定檔名標記與 `context` 的標題)。
-- `hc run --bg --no-parent --name <名> --cwd <repo root> --json -- <claude> "/discuss --thread <thread>"`。claude 用 `PORTHOLE_HERDR_CLAUDE`(預設 PATH 上的;程式的環境來自 herdr-core)。不帶 `--keep`:core 重啟後不留一個佔著名字的 shell。
+- `hc run --bg --no-parent --name <名> --cwd <repo root> --json -- <claude> "/discuss:discuss --thread <thread>"`。claude 用 `PORTHOLE_HERDR_CLAUDE`(預設 PATH 上的;程式的環境來自 herdr-core)。指令名是 plugin 指令的全名,裝法不同可用 `PORTHOLE_HERDR_DISCUSS` 換(只收一個 `/名字` 或 `/plugin:名字`,不合格用預設)。不帶 `--keep`:core 重啟後不留一個佔著名字的 shell。
 - 開完寫進 Herdr App 排版(core 文件 `herdr-app`):folder = repo root 的 Space 加一個 Tab(名字 = 對話名),沒有就建 Space;只加不刪。寫不進去不擋(`placed:false`),`hc attach` 照樣接得到。
-- 綁上要等那個 claude 跑完 `/discuss --thread`(幾秒);之後 `GET …/threads/:thread` 的 `binding` 就有值,網頁的話照 §4.2.3 走 `hc send`。
-- **依賴**:claude-workbench 的 `discuss` plugin 要有 `--thread <name>` 模式(綁到既有的 `doc/chat/<name>.md`,不經 `for-file` 另開)。
+- 綁上要等那個 claude 跑完 `/discuss:discuss --thread`(幾秒);之後 `GET …/threads/:thread` 的 `binding` 就有值,網頁的話照 §4.2.3 走 `hc send`。
+- **依賴**:claude-workbench 的 `discuss` plugin ≥ 0.2.0(有 `--thread <name>`:綁到既有的 `doc/chat/<name>.md`,不經 `for-file` 另開)。
 - 經 hub 放行(`hub-gate.ts`),仍受 `PORTHOLE_HUB_REPOS` 與 `PORTHOLE_HERDR_REPOS` 兩份名單管。
 
 #### 4.2.2 統一收件匣來源(契約 v1)
