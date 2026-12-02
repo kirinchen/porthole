@@ -191,3 +191,14 @@ export function itemContext(c: ItemContext): string {
 export function itemTitle(c: ItemContext, fallback: string): string {
   return [c.agent, c.view, c.item].filter(Boolean).join(' · ') || fallback;
 }
+
+/**
+ * agent page 一個項目的多條對話(SPEC §4.2.4):預設那條 `<base>` + `<base>__<n>`(n = 1–9999,不帶前導 0)。
+ * 純函式;回傳照序號排(預設那條在最前)。
+ */
+export function relatedThreads<T extends { name: string }>(rows: readonly T[], base: string): T[] {
+  const esc = base.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(`^${esc}__([1-9][0-9]{0,3})$`);
+  const seq = (name: string) => (name === base ? 0 : Number(re.exec(name)?.[1] ?? -1));
+  return rows.filter((r) => seq(r.name) >= 0).sort((a, b) => seq(a.name) - seq(b.name));
+}

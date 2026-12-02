@@ -44,6 +44,7 @@ import {
   cleanItemContext,
   itemContext,
   itemTitle,
+  relatedThreads,
 } from '../lib/chat-link.ts';
 import { viaHub } from '../lib/hub-gate.ts';
 import { parseTurns, shortText, inboxState, type SummaryTurn } from '../lib/chat-summary.ts';
@@ -400,6 +401,21 @@ export default async function chatRoutes(app: FastifyInstance) {
       let name = base;
       for (let i = 2; taken.has(name); i++) name = `${base}-${i}`;
       return { name, title: null, exists: false };
+    },
+  );
+
+  // agent page 一個項目的多條對話(SPEC §4.2.4):只回 <base> 與 <base>__<n>,不列整個 repo(經 hub 也放行)。
+  app.get<{ Params: { repo: string; thread: string } }>(
+    '/api/:repo/chat/threads/:thread/related',
+    async (req, reply) => {
+      const base = req.params.thread;
+      if (safeThread(base) !== base) return reply.code(400).send({ error: 'bad thread name' });
+      const root = guard.repoRoot(req.params.repo);
+      guard.resolveInRepo(req.params.repo, CHAT_DIR); // doc/chat 是 symlink 逃出 repo → 403
+      const rows = await listThreads(root);
+      return {
+        threads: relatedThreads(rows, base).map((r) => ({ name: r.name, title: r.title, mtime: Math.round(r.mtime) })),
+      };
     },
   );
 

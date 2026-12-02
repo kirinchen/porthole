@@ -20,6 +20,7 @@ export function viaHub(headers: Record<string, string | string[] | undefined>): 
 const ROUTES: readonly { method: string; re: RegExp }[] = [
   { method: 'POST', re: /^\/api\/([^/]+)\/chat$/ }, // 送出(SSE)
   { method: 'GET', re: /^\/api\/([^/]+)\/chat\/threads\/[^/]+$/ }, // 讀那條
+  { method: 'GET', re: /^\/api\/([^/]+)\/chat\/threads\/[^/]+\/related$/ }, // 同一項目的多條對話
   { method: 'POST', re: /^\/api\/([^/]+)\/chat\/threads\/[^/]+\/seen$/ }, // 看過
   { method: 'GET', re: /^\/api\/([^/]+)\/chat\/jobs\/[^/]+$/ }, // 還在跑嗎
   { method: 'DELETE', re: /^\/api\/([^/]+)\/chat\/jobs\/[^/]+$/ }, // 中斷

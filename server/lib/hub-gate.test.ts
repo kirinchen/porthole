@@ -17,6 +17,9 @@ test('hubAllowed:對話那幾支 + 白名單 repo 才放', () => {
   assert.equal(hubAllowed('GET', '/api/repo-a/chat/jobs/drafts-ev-0004', R), true);
   assert.equal(hubAllowed('DELETE', '/api/repo-a/chat/jobs/drafts-ev-0004', R), true);
   assert.equal(hubAllowed('POST', '/api/repo-a/chat/threads/drafts-ev-0004/herdr', R), true);
+  assert.equal(hubAllowed('GET', '/api/repo-a/chat/threads/plan-x/related', R), true);
+  assert.equal(hubAllowed('POST', '/api/repo-a/chat/threads/plan-x/related', R), false);
+  assert.equal(hubAllowed('GET', '/api/kelp/chat/threads/plan-x/related', R), false);
   assert.equal(hubAllowed('GET', '/api/repo-a/chat/threads/drafts-ev-0004/herdr', R), false);
 });
 

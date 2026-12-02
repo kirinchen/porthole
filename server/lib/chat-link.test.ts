@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   readPin,
   setPin,
+  relatedThreads,
   cleanItemContext,
   itemContext,
   itemTitle,
@@ -136,4 +137,12 @@ test('cleanItemContext:只收四個字串欄位、單行、限長', () => {
   assert.match(itemContext(c!), /^\[porthole 項目脈絡\]\nagent: agent-a\nView: drafts\n項目: ev-0004/);
   assert.equal(itemTitle({ agent: 'agent-b', view: 'topics' }, 'x'), 'agent-b · topics');
   assert.match(itemContext({ view: 'topics' }), /項目: \(清單/);
+});
+
+test('relatedThreads:只回 base 與 base__<n>,照序號排', () => {
+  const rows = ['plan-x__10', 'plan-x', 'plan-x__2', 'plan-x__0', 'plan-x__02', 'plan-x__12345', 'plan-x__x', 'plan-xy', 'plan-x__2__3', 'other']
+    .map((name) => ({ name }));
+  assert.deepEqual(relatedThreads(rows, 'plan-x').map((r) => r.name), ['plan-x', 'plan-x__2', 'plan-x__10']);
+  assert.deepEqual(relatedThreads([{ name: 'a__1' }], 'a').map((r) => r.name), ['a__1']);
+  assert.deepEqual(relatedThreads([{ name: 'plan-x' }], 'plan-y'), []);
 });
