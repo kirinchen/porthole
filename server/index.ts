@@ -15,7 +15,6 @@ import { PathGuardError, guard } from './lib/path-guard.ts';
 import { stateDir } from './lib/state-dir.ts';
 import { untrustedApiRequest } from './lib/sandbox.ts';
 import fsRoutes from './routes/fs.ts';
-import { viaHub, hubAllowed } from './lib/hub-gate.ts';
 import chatRoutes, { shutdownJobs } from './routes/chat.ts';
 import d2Routes from './routes/d2.ts';
 
@@ -41,13 +40,6 @@ app.setErrorHandler((err: Error & { statusCode?: number }, _req, reply) => {
 app.addHook('onRequest', async (req, reply) => {
   if (req.raw.url?.startsWith('/api') && untrustedApiRequest(req.headers)) {
     return reply.code(403).send({ error: 'cross-origin request blocked' });
-  }
-});
-
-// 經 hub 代理來的:只放外殼對話那幾支 + 白名單 repo(PORTHOLE_HUB_REPOS),其餘 403(lib/hub-gate.ts)。
-app.addHook('onRequest', async (req, reply) => {
-  if (viaHub(req.headers) && !hubAllowed(req.method, req.raw.url ?? '')) {
-    return reply.code(403).send({ error: 'not available via hub' });
   }
 });
 

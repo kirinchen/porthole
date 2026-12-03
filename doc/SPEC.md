@@ -53,7 +53,7 @@ Node 走 nvm 管理。前端 strict TS,`no-explicit-any` 比照 InRay 從嚴。
   - **停在權限對話框(`blocked`)→ 拒送**並把原因顯示在畫面上;porthole 不替人按掉對話框。
   - 綁定的 cwd 必須落在該 repo 內(path-guard),session id / 終端機位址過格式白名單。
   - 能送的內容與本來就有的 `/api/:repo/chat`(YOLO 的 `claude -p`)同一級:都是「對 repo 裡的 agent 說一句話」。差別是終端機那個 agent **不是** YOLO,要權限時會停下來等人。
-- **2026-11-28 再放寬一格:`hc run`(轉 Herdr,§4.2.5;Owner 決定)**。上面那條窄路原本只有 `get` / `send`;現在多一個「在 repo root 開一個新的終端機跑 claude」。理由:外殼與網頁要能把一條對話交給看得到、接得手的終端機 agent,而 hub 不 spawn agent,開的人只能是本來就擁有對話與綁定的 porthole。邊界:
+- **2026-11-28 再放寬一格:`hc run`(轉 Herdr,§4.2.5;Owner 決定)**。上面那條窄路原本只有 `get` / `send`;現在多一個「在 repo root 開一個新的終端機跑 claude」。理由:外殼與網頁要能把一條對話交給看得到、接得手的終端機 agent,而 hub 不 spawn agent,開的人只能是本來就擁有對話與綁定的 porthole。(2026-12-03:hub 的外殼改由 hub 自己叫 `hc`,不再呼叫這支;porthole 前端也沒有入口。API 保留、仍預設關閉。)邊界:
   - **預設關閉**:`.env` 的 `PORTHOLE_HERDR_REPOS` 沒設 → 404;只開名單裡的 repo。沒有 hc → 503,不影響其他功能。
   - **只開新的**:terminal 名由 porthole 從 repo + thread 算(`ph-<thread>-<雜湊>`),同名還活著就不碰、回 `exists`。沒有任何 kill / `--force`;claude **不帶** `--dangerously-skip-permissions`,要權限時停下來等人。cwd = repo root(path-guard),瀏覽器決定不了程式、參數、位置。
   - **綁定仍只由終端機那邊寫**:porthole 只把第一句 `/discuss:discuss --thread <thread>` 交給那個 claude,由它自己寫綁定表;porthole 依舊沒有寫綁定的 API。
@@ -62,7 +62,6 @@ Node 走 nvm 管理。前端 strict TS,`no-explicit-any` 比照 InRay 從嚴。
 - **repo 裡的 HTML / SVG 不得與 porthole 同源執行**(同網域上有 YOLO 的 `/api/:repo/chat` 與寫檔 API;`server/lib/sandbox.ts`):
   - 回 HTML 時帶 `Content-Security-Policy: sandbox allow-scripts allow-modals allow-pointer-lock`(**不給 `allow-same-origin`**),SVG / XML 帶純 `sandbox`;所有 raw 回應帶 `X-Content-Type-Options: nosniff`。iframe 內或直接開網址都是 opaque origin。
   - `/api/*` 拒收 `Origin: null` 與 `Sec-Fetch-Site: cross-site` 的請求(403)—— sandbox 文件送的 simple request 不必過 CORS preflight 就會到後端,只靠 CORS 擋不住副作用。
-  - **經 hub(反向代理)來的請求**(帶 `X-Forwarded-Prefix`;hub 一律加、且不轉送 client 自帶的 `x-forwarded-*`)只放行 agent/View 外殼對話那幾支:`POST /api/<repo>/chat`、`GET /api/<repo>/chat/threads/<t>`、`GET …/threads/<t>/related`、`POST …/threads/<t>/seen`、`GET|DELETE /api/<repo>/chat/jobs/<t>`、`POST …/threads/<t>/herdr`(§4.2.5),且 `<repo>` 要在 `.env` 的 `PORTHOLE_HUB_REPOS`(沒設 = 經 hub 一律不放行);其餘(檔案 API、列表、改名、刪除、收件匣、SPA、`/run`)一律 403(`server/lib/hub-gate.ts`)。原因:hub 上有別的服務與各 repo 自己寫的頁面,porthole 整包掛上去就等於跟它們同源。外殼與 porthole 對話放在**跟那些頁面不同的 origin**,那些頁面的 JS 才碰不到對話 API(由 hub 那邊保證;porthole 這層是第二道)。
 - **預設綁 `127.0.0.1`(loopback)**。綁定由 repo root 的 `.env` 之 `HOST` 決定(`server/env.ts` 載入;設定範本 `.env.example`)。
   - **正式部署綁 tailscale 網卡 IP**(網址 **http://<your-tailscale-ip>:4321**)→ **只 tailnet 可達**,不開 LAN、也不綁 loopback。等於用 **tailnet 成員身分當網路層認證**,收掉 LAN 破口。本機開瀏覽器也走 tailscale 網址。部署見 `RUN.md`「systemd 常駐」+ `deploy/`。
   - **不要綁 `0.0.0.0`**:那會連 LAN 整段一起開;porthole 無認證(§8),只在完全信任的網路才可。預設值仍維持 `127.0.0.1`,放寬綁定屬部署時的顯式決定(改 `.env`,不改 code 預設)。
@@ -320,10 +319,11 @@ porthole 送出 → 看綁定:
 ---
 
 
-#### 4.2.4 agent/View 外殼的對話(2026-11-27)
+#### 4.2.4 agent/View 外殼的對話(2026-11-27;2026-12-03 外殼改由 hub 自己跑)
 
-- hub 的 `/a/<agent>/<view>?item=` 外殼右邊用 porthole 對話:紀錄落在 `<repo>/doc/chat/<view>-<item>.md`(沒 item = `<view>.md`),格式同一般對話、進 git。agent 名 → repo 名由外殼對照;porthole 只認 `PORTHOLE_HUB_REPOS` 裡的 repo。
-- **固定檔名(pin)**:`POST /api/:repo/chat` 帶 `pin: true`(經 hub 來的一律視為 pin)→ 檔頭寫 `<!-- porthole:pin -->`,新檔順便補 `# <agent> · <view> · <item>`。之後自動 / 手動改名**只改標題(H1),檔名不動**,外殼下次用同一個名字找得回來。
+- **2026-12-03 起 hub 不再代理到 porthole**:`/a/<agent>/<view>?item=` 外殼右邊的對話由 hub 自己提供 API、自己起 `claude -p`,紀錄仍落在 `<repo>/doc/chat/<view>-<item>.md`(沒 item = `<view>.md`),格式同一般對話、進 git —— porthole 的 Chat / 收件匣照常讀得到。原本「經 hub 只放對話那幾支」的閘(`hub-gate.ts`、`PORTHOLE_HUB_REPOS`)已拿掉。hub 仍會直連 `POST …/threads/<t>/seen` 轉告已讀(§4.2.2 收件匣)。
+- 下面這些參數 / 端點留著,直連 porthole 時一樣可用:
+- **固定檔名(pin)**:`POST /api/:repo/chat` 帶 `pin: true` → 檔頭寫 `<!-- porthole:pin -->`,新檔順便補 `# <agent> · <view> · <item>`。之後自動 / 手動改名**只改標題(H1),檔名不動**,外殼下次用同一個名字找得回來。
 - **項目脈絡**:body 帶 `context: {agent, view, item, route}`(各欄單行、≤200 字、去控制字元)→ 每輪在 prompt 前加 `[porthole 項目脈絡]` 區塊(位置同綁檔脈絡),agent 知道「這筆」是哪一筆。綁終端機 session 走 `hc send` 的那條不帶(只送使用者原話)。
 - **一個項目多條對話**:第 1 條 = `<view>-<item>`,第 n 條(n ≥ 2)= `<那個名字>__<n>`(n 最多 4 位數,由外殼決定)。`GET /api/:repo/chat/threads/:base/related` → `{threads:[{name, title, mtime(毫秒)}]}`,只回 `name === base` 或符合 `^<base>__[1-9][0-9]{0,3}$` 的檔,照序號排;不列整個 repo(外殼看不到別的對話)。`base` 不合檔名規則 → 400。
 - `GET /api/:repo/chat/threads/:t?turns=1` 另附 `title` 與解析好的 `turns`(role = user / assistant),外殼不必自己解析 markdown。
@@ -344,12 +344,12 @@ POST /api/:repo/chat/threads/:thread/herdr   body: {context?, pin?}
   找不到 hc → 503 {code:"no-hc"};hc run 失敗 → 502 {code:"failed"}
 ```
 
-- 對話檔還不在就先建(只有標題;經 hub 或 `pin:true` 照 §4.2.4 寫固定檔名標記與 `context` 的標題)。
+- 對話檔還不在就先建(只有標題;`pin:true` 照 §4.2.4 寫固定檔名標記與 `context` 的標題)。
 - `hc run --bg --no-parent --name <名> --cwd <repo root> --json -- <claude> "/discuss:discuss --thread <thread>"`。claude 用 `PORTHOLE_HERDR_CLAUDE`(預設 PATH 上的;程式的環境來自 herdr-core)。指令名是 plugin 指令的全名,裝法不同可用 `PORTHOLE_HERDR_DISCUSS` 換(只收一個 `/名字` 或 `/plugin:名字`,不合格用預設)。不帶 `--keep`:core 重啟後不留一個佔著名字的 shell。
 - 開完寫進 Herdr App 排版(core 文件 `herdr-app`):folder = repo root 的 Space 加一個 Tab(名字 = 對話名),沒有就建 Space;只加不刪。寫不進去不擋(`placed:false`),`hc attach` 照樣接得到。
 - 綁上要等那個 claude 跑完 `/discuss:discuss --thread`(幾秒);之後 `GET …/threads/:thread` 的 `binding` 就有值,網頁的話照 §4.2.3 走 `hc send`。
 - **依賴**:claude-workbench 的 `discuss` plugin ≥ 0.2.0(有 `--thread <name>`:綁到既有的 `doc/chat/<name>.md`,不經 `for-file` 另開)。
-- 經 hub 放行(`hub-gate.ts`),仍受 `PORTHOLE_HUB_REPOS` 與 `PORTHOLE_HERDR_REPOS` 兩份名單管。
+- 只受 `PORTHOLE_HERDR_REPOS` 名單管。2026-12-03 起 hub 不再呼叫(外殼的轉 Herdr 由 hub 直接叫 `hc`),porthole 前端也沒有入口 → 目前沒有呼叫者;保留以便日後網頁要接,不用就別設 `PORTHOLE_HERDR_REPOS`。
 
 #### 4.2.2 統一收件匣來源(契約 v1)
 

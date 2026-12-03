@@ -2,7 +2,7 @@
  * chat route — 對話。
  *  POST   /api/:repo/chat                   body {thread, prompt, link?, model?, effort?, pin?, context?} → SSE 串流 claude -p
  *                                           pin = 固定檔名(改名只改標題);context = {agent,view,item,route} 項目脈絡
- *                                           (agent/View 外殼;經 hub 來的一律 pin)
+ *                                           (agent/View 外殼帶 pin: true)
  *                                            (綁了終端機 session 的對話改走 hc send / --resume,SPEC §4.2.3)
  *  GET    /api/:repo/chat/threads           列 <repo>/doc/chat/*.md(含 title / link)
  *  GET    /api/:repo/chat/threads/:thread   讀某 thread(?turns=1 另附解析好的 turns)
@@ -46,7 +46,6 @@ import {
   itemTitle,
   relatedThreads,
 } from '../lib/chat-link.ts';
-import { viaHub } from '../lib/hub-gate.ts';
 import { parseTurns, shortText, inboxState, type SummaryTurn } from '../lib/chat-summary.ts';
 import { seenStore } from '../lib/chat-seen.ts';
 import {
@@ -404,7 +403,7 @@ export default async function chatRoutes(app: FastifyInstance) {
     },
   );
 
-  // agent page 一個項目的多條對話(SPEC §4.2.4):只回 <base> 與 <base>__<n>,不列整個 repo(經 hub 也放行)。
+  // agent page 一個項目的多條對話(SPEC §4.2.4):只回 <base> 與 <base>__<n>,不列整個 repo。
   app.get<{ Params: { repo: string; thread: string } }>(
     '/api/:repo/chat/threads/:thread/related',
     async (req, reply) => {
@@ -427,7 +426,7 @@ export default async function chatRoutes(app: FastifyInstance) {
       try {
         const content = await fs.readFile(target, 'utf8');
         const binding = bindingView(req.params.repo, safeThread(req.params.thread));
-        // ?turns=1:外殼(hub)不必自己解析 markdown(role = user / assistant,同收件匣摘要)
+        // ?turns=1:呼叫端不必自己解析 markdown(role = user / assistant,同收件匣摘要)
         if (req.query.turns === '1') return { content, binding, title: readH1(content), turns: parseTurns(content) };
         return { content, binding };
       } catch {
@@ -499,7 +498,7 @@ export default async function chatRoutes(app: FastifyInstance) {
         } catch {
           /* 還沒有 */
         }
-        const pin = req.body?.pin === true || viaHub(req.headers);
+        const pin = req.body?.pin === true;
         if (raw === null || (pin && !readPin(raw))) {
           const ctx = cleanItemContext(req.body?.context);
           const title = ctx ? itemTitle(ctx, thread) : thread;
@@ -597,9 +596,9 @@ export default async function chatRoutes(app: FastifyInstance) {
     const effort = EFFORTS.includes(req.body?.effort as never) ? req.body?.effort : undefined;
     // 綁檔對話:link = 那個檔的 repo 相對路徑(SPEC §4.2.1)。
     const link = relPath(req.body?.link);
-    // agent/View 外殼:項目脈絡 + 固定檔名。經 hub 來的一律固定(外殼靠檔名找回那條)。
+    // agent/View 外殼:項目脈絡 + 固定檔名(pin: true;外殼靠檔名找回那條)。
     const ctx = cleanItemContext(req.body?.context);
-    const pin = req.body?.pin === true || viaHub(req.headers);
+    const pin = req.body?.pin === true;
 
     let cwd = guard.repoRoot(repo); // CWD = repo root
     const file = guard.resolveInRepo(repo, `${CHAT_DIR}/${thread}.md`); // 寫入面:只允許 doc/chat/
