@@ -3,7 +3,7 @@
  *
  * 這裡**只有 `get` 與 `send`**。不 `keys`、不 `read`、不 `kill`,也不帶 `--force`
  * (那會替人回答權限對話框)。argv 直接 spawn、不經 shell;目標位址由 chat-bind 驗過格式。
- * 唯一的 `run`(轉 Herdr,預設關閉)在 herdr.ts,共用這裡的 `runHc` / `hcEnv`(SPEC §4.2.5)。
+ * 2026-12-03 拿掉了 `run`(轉 Herdr):pass to herdr 改由入口 hub 做(Tide #312)。
  */
 import { spawn } from 'node:child_process';
 import type { HcView } from './chat-bind.ts';
@@ -38,7 +38,7 @@ export function hcEnv(src: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   return env;
 }
 
-export function runHc(args: string[], timeoutMs: number, stdin?: string): Promise<Ran> {
+function runHc(args: string[], timeoutMs: number): Promise<Ran> {
   return new Promise((resolve) => {
     const env = hcEnv();
     let out = '';
@@ -51,7 +51,7 @@ export function runHc(args: string[], timeoutMs: number, stdin?: string): Promis
       resolve(r);
     };
     const child = spawn(HC_BIN, args, { env, stdio: ['pipe', 'pipe', 'pipe'] });
-    child.stdin.end(stdin ?? '');
+    child.stdin.end();
     const timer = setTimeout(() => {
       child.kill('SIGTERM');
       finish({ code: null, out, err: err || 'hc timed out', missing: false });

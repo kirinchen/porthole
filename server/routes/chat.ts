@@ -60,7 +60,6 @@ import {
   type Binding,
 } from '../lib/chat-bind.ts';
 import { hcGet, hcSend } from '../lib/hc.ts';
-import { HERDR_REPOS, openHerdr } from '../lib/herdr.ts';
 
 const CHAT_DIR = 'doc/chat';
 /** 檔頭讀多少就夠拿到 title + link(列表可能幾十個檔,不為兩行把整檔讀進來)。 */
@@ -466,52 +465,6 @@ export default async function chatRoutes(app: FastifyInstance) {
       j.aborted = true;
       j.run.abort();
       return { ok: true };
-    },
-  );
-
-  // 轉 Herdr(SPEC §4.2.5,預設關閉):開一個 herdr 終端機跑 claude,由那個 session 自己 /discuss --thread 綁上這條。
-  // porthole 不寫綁定表;同名終端機活著 / 已綁著還開著的 session → 不另開。
-  const opening = new Set<string>();
-  app.post<{ Params: { repo: string; thread: string }; Body: { context?: unknown; pin?: boolean } }>(
-    '/api/:repo/chat/threads/:thread/herdr',
-    async (req, reply) => {
-      const repo = req.params.repo;
-      if (!HERDR_REPOS.length) return reply.code(404).send({ error: '轉 Herdr 沒有打開(PORTHOLE_HERDR_REPOS)', code: 'disabled' });
-      if (!HERDR_REPOS.includes(repo)) return reply.code(403).send({ error: `${repo} 不在可轉 Herdr 的名單`, code: 'not-allowed' });
-      const thread = safeThread(req.params.thread);
-      const cwd = guard.repoRoot(repo); // repo 名過 path-guard;終端機一律開在 repo root
-      const file = guard.resolveInRepo(repo, `${CHAT_DIR}/${thread}.md`);
-      const key = jobKey(repo, thread);
-      if (jobs.has(key)) return reply.code(409).send({ error: '這條對話正在回覆,等它回完再轉', code: 'running' });
-
-      const bind = findBinding(repo, thread);
-      if (bind && !bind.ended_at && pidAlive(bind.pid) !== false) {
-        return { exists: true, bound: true, terminal: bind.terminal, name: null, placed: true };
-      }
-      if (opening.has(key)) return reply.code(409).send({ error: '正在開,稍等', code: 'opening' });
-      opening.add(key);
-      try {
-        // 對話檔不在就先建(固定檔名 + 標題),讓 /discuss --thread 有檔可綁。寫入面仍是 doc/chat/。
-        let raw: string | null = null;
-        try {
-          raw = await fs.readFile(file, 'utf8');
-        } catch {
-          /* 還沒有 */
-        }
-        const pin = req.body?.pin === true;
-        if (raw === null || (pin && !readPin(raw))) {
-          const ctx = cleanItemContext(req.body?.context);
-          const title = ctx ? itemTitle(ctx, thread) : thread;
-          const next = pin ? setPin(raw ?? '', title) : (raw ?? `# ${title}\n`);
-          await fs.mkdir(path.dirname(file), { recursive: true });
-          await fs.writeFile(file, next, 'utf8');
-        }
-        const r = await openHerdr(repo, thread, cwd);
-        if (!r.ok) return reply.code(r.code === 'no-hc' ? 503 : 502).send({ error: r.error, code: r.code });
-        return { exists: r.exists, bound: false, terminal: r.terminal, name: r.name, placed: r.placed };
-      } finally {
-        opening.delete(key);
-      }
     },
   );
 
